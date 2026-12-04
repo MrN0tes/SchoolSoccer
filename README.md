@@ -1,4 +1,4 @@
-# SchoolSoccer
+# School Soccer
 
 A top-down five-a-side soccer game that runs in the browser. Play the computer, or a friend online.
 
