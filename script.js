@@ -58,7 +58,7 @@
   let trail = [];
   let score = { home: 0, away: 0 };
   let timeLeft = MATCH_SECONDS;
-  let state = 'kickoff';       // kickoff | play | goal | over
+  let state = 'kickoff';       // intro | kickoff | play | goal | over
   let stateTimer = 1;
   // demo: AI vs AI behind the menu. single: you vs computer.
   // host: you run the online match for everyone. guest: the host's match drives yours.
@@ -102,6 +102,7 @@
     if (keys[code]) return;
     keys[code] = true;
     unlockAudio();
+    if (state === 'intro' && !isDemo() && (code === 'Space' || code === 'Enter')) { requestSkip(); return; }
     if (code === 'Space') { charging = true; charge = 0; }
     else if (code === 'KeyE' || code === 'KeyX') localEv.pass = true;
     else if (code === 'KeyQ' || code === 'KeyC') localEv.switch = true;
@@ -111,6 +112,7 @@
   }
   function release(code) {
     keys[code] = false;
+    if (state === 'intro') { charging = false; charge = 0; }
     if (code === 'Space' && charging) {
       charging = false;
       localEv.shoot = true; localEv.shootCharge = charge;
@@ -162,6 +164,7 @@
     b.addEventListener('pointerup', up);
     b.addEventListener('pointercancel', up);
   }
+  canvas.addEventListener('pointerdown', () => { unlockAudio(); if (state === 'intro' && !isDemo()) requestSkip(); });
   bindHold('tShoot', 'Space');
   bindHold('tPass', 'KeyE');
   bindHold('tSwitch', 'KeyQ');
@@ -189,10 +192,34 @@
     if (name === 'kick') tone(160, 0.09, 'triangle', clamp(0.08 + a * 0.012, 0.08, 0.3), 55);
     else if (name === 'post') tone(900, 0.15, 'square', 0.06, 600);
     else if (name === 'whistle') { for (let i = 0; i < a; i++) tone(2750, b, 'square', 0.035, 2600, i * (b + 0.12)); }
+    else if (name === 'crowd') crowd(a, b);
+    else if (name === 'fanfare') {
+      [[392, 0], [523, 0.18], [659, 0.36], [784, 0.54], [659, 0.9], [784, 1.08]].forEach(([f, d], i) =>
+        tone(f, i === 5 ? 0.7 : 0.22, 'triangle', 0.1, null, d));
+    }
     else if (name === 'goal') {
       playSfx('whistle', 1, 0.4);
       [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.25, 'triangle', 0.12, null, 0.45 + i * 0.1));
     }
+  }
+  // Crowd noise: filtered white noise that swells and fades. a = seconds, b = loudness.
+  let noiseBuf = null;
+  function crowd(dur = 2, vol = 0.25) {
+    if (!actx || muted) return;
+    if (!noiseBuf) {
+      noiseBuf = actx.createBuffer(1, actx.sampleRate * 2, actx.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+    const t = actx.currentTime;
+    const src = actx.createBufferSource(), f = actx.createBiquadFilter(), g = actx.createGain();
+    src.buffer = noiseBuf; src.loop = true;
+    f.type = 'bandpass'; f.frequency.value = 900; f.Q.value = 0.6;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + Math.min(0.6, dur * 0.3));
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    src.connect(f).connect(g).connect(actx.destination);
+    src.start(t); src.stop(t + dur + 0.05);
   }
   let pendingSfx = [];
   // Plays a sound here and, when hosting, on your friend's screen too
@@ -202,16 +229,21 @@
   }
 
   // ---------- Match flow ----------
+  const takerOf = kickTeam => players.find(p => p.team === kickTeam && p.role === 'fwd');
+  // Where a player stands for a kick-off
+  function kickoffSpot(p, kickTeam) {
+    if (p === takerOf(kickTeam)) return { x: F.cx - TEAMS[kickTeam].dir * (PR + BR + 2), y: F.cy };
+    return { x: toX(p.team, p.role === 'fwd' ? 0.38 : p.ax), y: F.y + p.ay * F.h };
+  }
   function resetPositions(kickTeam) {
     ball.x = F.cx; ball.y = F.cy; ball.vx = ball.vy = 0; ball.ignore = null; trail = [];
     for (const p of players) {
-      const ax = p.role === 'fwd' ? 0.38 : p.ax;
-      p.x = toX(p.team, ax); p.y = F.y + p.ay * F.h;
+      const s = kickoffSpot(p, kickTeam);
+      p.x = s.x; p.y = s.y;
       p.vx = p.vy = 0; p.cd = 0; p.stuck = 0;
       p.face = TEAMS[p.team].dir === 1 ? 0 : Math.PI;
     }
-    const taker = players.find(p => p.team === kickTeam && p.role === 'fwd');
-    taker.x = F.cx - TEAMS[kickTeam].dir * (PR + BR + 2); taker.y = F.cy;
+    const taker = takerOf(kickTeam);
     // Give each person a player: the kick-off taker first, then the other forward, then defenders
     for (const team of ['home', 'away']) {
       const order = players.filter(p => p.team === team && p.role !== 'gk')
@@ -229,14 +261,100 @@
     localTeam = myPerson() ? myPerson().team : 'home';
     score = { home: 0, away: 0 };
     timeLeft = MATCH_SECONDS;
-    kickoffTeam = 'home';
+    kickoffTeam = Math.random() < 0.5 ? 'home' : 'away';   // the coin toss in the intro
     for (const p of players) p.stamina = 1;
-    resetPositions('home');
-    state = 'kickoff'; stateTimer = 1.2;
+    resetPositions(kickoffTeam);
+    startIntro();
     showPanel(null);
     setTeamNames();
+    updateHUD(true);
+  }
+
+  // ---------- Intro: walk-out, line-up, coin toss, take positions ----------
+  // Times (seconds since the intro began) for each part of the cut-scene.
+  const INTRO = { lineup: 3.6, toss: 6.6, flip: 7.4, result: 8.2, run: 8.6, end: 11.2 };
+  const LINE_Y = F.b - 80;          // where the teams line up, facing the main stand
+  const TUNNEL_Y = H + 24;          // the tunnel is under the bottom touchline
+  // stateTimer counts down from INTRO.end during the intro, so the time since it began is end - stateTimer
+  const introT = () => INTRO.end - stateTimer;
+
+  // Walk-out order inside each team: a forward leads as captain, the keeper is second
+  function introOrder(team) {
+    const t = players.filter(p => p.team === team);
+    return [t[3], t[0], t[1], t[2], t[4]];
+  }
+  function introSlot(p) {
+    const i = introOrder(p.team).indexOf(p), side = p.team === 'home' ? -1 : 1;
+    return {
+      tunnel: { x: F.cx + side * 18, y: TUNNEL_Y + i * 36 },
+      line: { x: F.cx + side * (46 + i * 44), y: LINE_Y }
+    };
+  }
+  // The referee walks out first with the ball, goes to the centre spot for the toss, then jogs off to the touchline
+  function refPos(t) {
+    const ease = v => { v = clamp(v, 0, 1); return v * v * (3 - 2 * v); };
+    const out = ease(t / 3), mid = ease((t - INTRO.toss) / (INTRO.flip - INTRO.toss));
+    const off = ease((t - INTRO.run) / (INTRO.end - INTRO.run - 0.4));
+    const y0 = TUNNEL_Y - 30, y1 = LINE_Y - 34, y2 = F.cy + 40;
+    return {
+      x: F.cx + 170 * off,
+      y: y0 + (y1 - y0) * out + (y2 - y1) * mid + (F.b - 24 - y2) * off,
+      walking: (t > 0 && t < 3) || (t > INTRO.toss && t < INTRO.flip) || (t > INTRO.run && t < INTRO.end - 0.4)
+    };
+  }
+
+  function startIntro() {
+    state = 'intro'; stateTimer = INTRO.end;
+    for (const p of players) {
+      const s = introSlot(p).tunnel;
+      p.x = s.x; p.y = s.y; p.vx = p.vy = 0; p.face = -Math.PI / 2;
+    }
+    const r = refPos(0);
+    ball.x = r.x + 10; ball.y = r.y; ball.vx = ball.vy = 0; trail = [];
+    sfx('crowd', 4.5, 0.18);
+  }
+
+  function introStep(dt) {
+    const before = introT();
+    stateTimer -= dt;
+    const t = introT();
+    const passed = at => before < at && t >= at;
+    if (passed(INTRO.lineup)) { sfx('fanfare'); sfx('crowd', 3.4, 0.22); }
+    if (passed(INTRO.flip)) sfx('kick', 1);
+    if (passed(INTRO.result)) sfx('crowd', 1.6, 0.2);
+    if (stateTimer <= 0) return endIntro();
+
+    for (const p of players) {
+      if (t < INTRO.run) {
+        const s = introSlot(p).line;
+        moveToward(p, s.x, s.y, 1.9);
+        if (t > INTRO.lineup - 0.4 && Math.hypot(p.vx, p.vy) < 0.4) p.face = Math.PI / 2;   // face the main stand
+      } else {
+        const s = kickoffSpot(p, kickoffTeam);
+        moveToward(p, s.x, s.y, 3.2);
+      }
+      p.x += p.vx; p.y += p.vy;
+      p.anim += Math.hypot(p.vx, p.vy) * 0.22;
+    }
+    // The ball stays with the referee until it goes on the centre spot
+    const r = refPos(t);
+    if (t < INTRO.flip) { ball.x = r.x + 10; ball.y = r.y - 4; }
+    else { ball.x += (F.cx - ball.x) * 0.15; ball.y += (F.cy - ball.y) * 0.15; }
+    updateHUD();
+  }
+
+  function endIntro() {
+    resetPositions(kickoffTeam);
+    state = 'kickoff'; stateTimer = 1.2;
     sfx('whistle', 1, 0.25);
     updateHUD(true);
+  }
+
+  // Space, Enter or a tap skips the intro. A friend's skip goes to the host, who runs the match.
+  function requestSkip() {
+    if (state !== 'intro') return;
+    if (mode === 'guest') send({ t: 'skip' });
+    else endIntro();
   }
 
   function enterMenu() {
@@ -606,10 +724,15 @@
     const dt = 1 / 60;
     if (charging) charge = Math.min(1, charge + 1 / 45);
 
+    if (state === 'intro') {
+      introStep(dt);
+      clearInputEvents(); clearLocalEv();
+      return;
+    }
     if (state === 'kickoff') {
       stateTimer -= dt;
       if (stateTimer <= 0) state = 'play';
-      clearInputEvents();
+      clearInputEvents(); clearLocalEv();
       return;
     }
 
@@ -817,6 +940,8 @@
       if (m.sw) h.inp.switch = true;
     } else if (m.t === 'team' && mode !== 'host') {
       switchTeam(h);
+    } else if (m.t === 'skip' && mode === 'host') {
+      requestSkip();
     } else if (m.t === 'again' && mode === 'host' && state === 'over') {
       startMatch('host');
     }
@@ -976,7 +1101,7 @@
       p: players.map(p => [r1(p.x), r1(p.y), r2(p.vx), r2(p.vy), r2(p.face), r2(p.stamina)]),
       b: [r1(ball.x), r1(ball.y), r2(ball.vx), r2(ball.vy), r2(ball.spin)],
       st: state, tm: r2(stateTimer), tl: r2(timeLeft),
-      sc: [score.home, score.away], g: goalTeam,
+      sc: [score.home, score.away], g: goalTeam, ko: kickoffTeam,
       // each person: [sid, team, player they control, last input of theirs the host has used]
       h: people.map(h => [h.sid, h.team === 'away' ? 1 : 0, players.indexOf(h.p), h.seq || 0])
     };
@@ -1008,7 +1133,8 @@
     });
     [ball.x, ball.y, ball.vx, ball.vy, ball.spin] = m.b.map(Number);
     const prev = state;
-    state = ['kickoff', 'play', 'goal', 'over'].includes(m.st) ? m.st : state;
+    state = ['intro', 'kickoff', 'play', 'goal', 'over'].includes(m.st) ? m.st : state;
+    if (m.ko === 'home' || m.ko === 'away') kickoffTeam = m.ko;
     stateTimer = +m.tm || 0;
     timeLeft = +m.tl || 0;
     if (Array.isArray(m.sc)) { score.home = +m.sc[0] || 0; score.away = +m.sc[1] || 0; }
@@ -1067,7 +1193,9 @@
     }
 
     // Between snapshots: your player follows your keys, everything else glides at its last known speed
-    if (state === 'play' || state === 'goal') {
+    if (state === 'intro') {
+      for (const p of players) { p.x += p.vx; p.y += p.vy; p.anim += Math.hypot(p.vx, p.vy) * 0.22; }
+    } else if (state === 'play' || state === 'goal') {
       const prevMe = me ? [me.x, me.y] : null;
       for (const p of players) {
         if (p === me && state === 'play') predictMove(p, msg.x, msg.y, a.sprint);
@@ -1084,7 +1212,7 @@
     }
     for (const p of players) { p.ox = (p.ox || 0) * 0.8; p.oy = (p.oy || 0) * 0.8; }
     ball.ox = (ball.ox || 0) * 0.8; ball.oy = (ball.oy || 0) * 0.8;
-    if (state === 'kickoff' || state === 'goal') stateTimer -= 1 / 60;
+    if (state === 'kickoff' || state === 'goal' || state === 'intro') stateTimer -= 1 / 60;
   }
 
   function copyCode(code, btn) {
@@ -1306,6 +1434,126 @@
     ctx.restore();
   }
 
+  // ---------- Intro drawing ----------
+  function drawTunnel() {
+    ctx.fillStyle = '#0b0f0d';
+    ctx.fillRect(F.cx - 52, F.b + 10, 104, H - F.b - 10);
+    ctx.fillStyle = '#26302b';
+    ctx.fillRect(F.cx - 58, F.b + 6, 6, H - F.b - 6);
+    ctx.fillRect(F.cx + 52, F.b + 6, 6, H - F.b - 6);
+  }
+
+  function drawReferee(t) {
+    const r = refPos(t);
+    const face = t > INTRO.run ? Math.atan2(F.b - 24 - F.cy - 40, 170) : t > INTRO.lineup && t < INTRO.toss ? Math.PI / 2 : -Math.PI / 2;
+    const stepA = r.walking ? Math.sin(t * 11) * 7 : 0;
+    ellipse(r.x + 4, r.y + 5, PR, PR * 0.8, 'rgba(0,0,0,0.28)');
+    ctx.save();
+    ctx.translate(r.x, r.y); ctx.rotate(face);
+    ellipse(stepA, -6, 4.5, 3.2, '#1b1b1b');
+    ellipse(-stepA, 6, 4.5, 3.2, '#1b1b1b');
+    ctx.fillStyle = '#16181a'; ctx.strokeStyle = '#000'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.ellipse(0, 0, 9, PR, 0, 0, TAU); ctx.fill(); ctx.stroke();
+    ellipse(1, 0, 6.5, 6.5, '#3a2a1e');
+    ctx.restore();
+    // The coin: spins up above the referee's head and lands
+    if (t > INTRO.flip && t < INTRO.run + 1) {
+      const k = clamp((t - INTRO.flip) / (INTRO.result - INTRO.flip), 0, 1);
+      const lift = Math.sin(k * Math.PI) * 70;
+      const squash = k < 1 ? Math.abs(Math.cos(k * 28)) : 1;
+      const done = k >= 1;
+      ctx.save();
+      ctx.translate(r.x + 22, r.y - 18 - lift);
+      ctx.fillStyle = done ? kit(kickoffTeam).color : '#f2c230';
+      ctx.strokeStyle = '#7a5c00'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.ellipse(0, 0, 9, Math.max(1.5, 9 * squash), 0, 0, TAU); ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  let flashes = [];
+  function drawFlashes(t) {
+    // Camera flashes in the crowd, busiest while the teams line up
+    const busy = t > INTRO.lineup - 1 && t < INTRO.toss + 0.5 ? 0.45 : 0.12;
+    if (Math.random() < busy) {
+      const top = Math.random() < 0.5;
+      flashes.push({ x: rand(20, W - 20), y: top ? rand(4, F.y - 6) : rand(F.b + 6, H - 4), life: 1 });
+    }
+    for (const f of flashes) {
+      ctx.fillStyle = `rgba(255,255,255,${f.life})`;
+      ctx.beginPath(); ctx.arc(f.x, f.y, 2 + f.life * 5, 0, TAU); ctx.fill();
+      f.life -= 0.12;
+    }
+    flashes = flashes.filter(f => f.life > 0);
+  }
+
+  function introCaption(text, t0, t1, t) {
+    if (t < t0 || t > t1) return;
+    const a = clamp(Math.min(t - t0, t1 - t) / 0.3, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.font = '600 22px Barlow, system-ui, sans-serif';
+    ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    const w = ctx.measureText(text).width + 40, x = F.x + 14, y = F.b - 62;
+    ctx.fillStyle = 'rgba(8,16,12,0.85)'; ctx.fillRect(x, y, w, 40);
+    ctx.fillStyle = '#ffd84a'; ctx.fillRect(x, y, 5, 40);
+    ctx.fillStyle = '#fff'; ctx.fillText(text, x + 20, y + 21);
+    ctx.restore();
+  }
+
+  function drawIntroOverlay(t) {
+    // Cinema bars slide in at the start and out at the end
+    const bar = 30 * clamp(Math.min(t / 0.5, (INTRO.end - t) / 0.5), 0, 1);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, bar); ctx.fillRect(0, H - bar, W, bar);
+
+    // Line-up title card
+    if (t > INTRO.lineup && t < INTRO.toss + 0.4) {
+      const k = t - INTRO.lineup;
+      const a = clamp(Math.min(k / 0.4, (INTRO.toss + 0.4 - t) / 0.4), 0, 1);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.translate(F.cx, F.y + 130);
+      const s = 1 + Math.max(0, 0.3 - k) * 1.2;
+      ctx.scale(s, s);
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.font = '700 96px Teko, Impact, sans-serif';
+      ctx.lineWidth = 8; ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+      ctx.strokeText('SCHOOL SOCCER', 0, 0);
+      ctx.fillStyle = '#ffd84a'; ctx.fillText('SCHOOL SOCCER', 0, 0);
+      ctx.font = '600 40px Teko, Impact, sans-serif';
+      const home = teamName('home').toUpperCase(), away = teamName('away').toUpperCase();
+      const gap = 34;
+      ctx.lineWidth = 5;
+      ctx.textAlign = 'right';
+      ctx.strokeText(home, -gap, 66); ctx.fillStyle = kit('home').color; ctx.fillText(home, -gap, 66);
+      ctx.textAlign = 'center';
+      ctx.strokeText('VS', 0, 66); ctx.fillStyle = '#fff'; ctx.fillText('VS', 0, 66);
+      ctx.textAlign = 'left';
+      ctx.strokeText(away, gap, 66); ctx.fillStyle = kit('away').color; ctx.fillText(away, gap, 66);
+      ctx.restore();
+    }
+
+    introCaption('The teams walk out of the tunnel…', 0.4, INTRO.lineup - 0.2, t);
+    introCaption('The referee tosses the coin…', INTRO.toss, INTRO.result, t);
+    introCaption(`${kickoffName()} · take your positions`, INTRO.result, INTRO.end - 0.4, t);
+
+    // Skip hint
+    ctx.save();
+    ctx.font = '600 15px Barlow, system-ui, sans-serif';
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.fillText(mode === 'guest' ? 'Space or tap: skip intro' : 'Space or tap to skip', W - 16, H - 15);
+    ctx.restore();
+  }
+
+  function kickoffName() {
+    const ours = kickoffTeam === localTeam;
+    if (!isOnline()) return `${kit(kickoffTeam).label} kicks off`;
+    if (room && room.size === 4) return ours ? 'Your team kicks off' : 'Opponents kick off';
+    return ours ? 'You kick off' : 'Your friend kicks off';
+  }
+
   // Guest: draw everything nudged by its easing offset, then put the real positions back
   function shiftDrawn(sign) {
     for (const p of players) { p.x += sign * (p.ox || 0); p.y += sign * (p.oy || 0); }
@@ -1316,12 +1564,15 @@
     const eased = mode === 'guest';
     if (eased) shiftDrawn(1);
     ctx.drawImage(pitch, 0, 0);
+    const intro = state === 'intro' && !isDemo();
+    if (intro) { drawTunnel(); drawFlashes(introT()); drawReferee(introT()); }
     for (const p of players) drawPlayer(p, now);
     drawBall();
     drawGoal(F.x, 1);
     drawGoal(F.r, -1);
     const me = myPerson() && myPerson().p;
-    if (me && !isDemo()) drawLocalUI(me);
+    if (me && !isDemo() && !intro) drawLocalUI(me);
+    if (intro) drawIntroOverlay(introT());
 
     if (state === 'goal' && !isDemo() && goalTeam) {
       const big = room && room.size === 4, ours = goalTeam === localTeam;

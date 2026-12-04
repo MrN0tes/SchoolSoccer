@@ -18,6 +18,8 @@ A top-down five-a-side soccer game that runs in the browser. Play the computer, 
 
 On phones and tablets an on-screen joystick and buttons appear instead.
 
+Every match opens with an intro like a real match: the teams walk out of the tunnel behind the referee, line up, the referee tosses a coin to decide who kicks off, and everyone runs to their positions. Press **Space** or tap the pitch to skip it.
+
 ## Playing online with friends
 
 **1v1:** click **Host 1v1** and send your friend the 5-letter code. They type it into **Friend's code** and click **Join**, and the match starts.
