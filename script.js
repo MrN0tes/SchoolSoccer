@@ -83,12 +83,28 @@
   const kit = team => TEAMS[localTeam === 'away' ? other(team) : team];
   const isOnline = () => mode === 'host' || mode === 'guest';
 
+  // Stat multipliers: 1 everywhere is the normal game. Your club's cards change them against the computer.
+  const NEUTRAL = { pac: 1, sho: 1, pas: 1, def: 1, gk: 1 };
   for (const team of ['home', 'away']) {
     FORMATION.forEach((f, i) => players.push({
       team, role: f.role, ax: f.ax, ay: f.ay, id: team + i,
       x: 0, y: 0, vx: 0, vy: 0, face: 0, cd: 0, stuck: 0, anim: Math.random() * TAU,
-      stamina: 1, hair: HAIR[(i * 3 + (team === 'away' ? 2 : 0)) % HAIR.length]
+      stamina: 1, hair: HAIR[(i * 3 + (team === 'away' ? 2 : 0)) % HAIR.length], m: NEUTRAL
     }));
+  }
+  for (const p of players) p.hair0 = p.hair;
+
+  // Everyone back to the standard 2-2 with normal stats; with a club lineup, your team uses it instead
+  function setupTeams(club) {
+    players.forEach(p => {
+      const f = FORMATION[players.filter(q => q.team === p.team).indexOf(p)];
+      p.role = f.role; p.ax = f.ax; p.ay = f.ay; p.hair = p.hair0; p.m = NEUTRAL;
+    });
+    if (!club) return;
+    players.filter(p => p.team === 'home').forEach((p, i) => {
+      const s = club.slots[i];
+      p.role = s.role; p.ax = s.ax; p.ay = s.ay; p.hair = s.hair; p.m = s.m;
+    });
   }
 
   // ---------- Local input ----------
@@ -106,6 +122,7 @@
     if (code === 'Space') { charging = true; charge = 0; }
     else if (code === 'KeyE' || code === 'KeyX') localEv.pass = true;
     else if (code === 'KeyQ' || code === 'KeyC') localEv.switch = true;
+    else if (code === 'Escape' && Club.escape(closeClub)) return;
     else if (code === 'KeyP' || code === 'Escape') togglePause();
     else if (code === 'KeyM') muted = !muted;
     else if (code === 'Enter' && isDemo() && !menuPanel.classList.contains('hidden')) startMatch('single');
@@ -258,6 +275,9 @@
     unlockAudio();
     mode = newMode; paused = false;
     if (newMode === 'single') { people = [{ sid: 0, team: 'home', p: null, inp: newInput(), seq: 0 }]; mySid = 0; }
+    // Your club (formation, players, stats) only plays against the computer
+    setupTeams(newMode === 'single' ? Club.lineup() : null);
+    lastReward = null;
     localTeam = myPerson() ? myPerson().team : 'home';
     score = { home: 0, away: 0 };
     timeLeft = MATCH_SECONDS;
@@ -360,6 +380,7 @@
   function enterMenu() {
     mode = 'demo'; paused = false;
     people = []; mySid = 0; localTeam = 'home';
+    setupTeams(null);
     score = { home: 0, away: 0 };
     resetPositions('home');
     state = 'kickoff'; stateTimer = 1;
@@ -368,9 +389,11 @@
     updateHUD(true);
   }
 
+  let lastReward = null;
   function endMatch() {
     state = 'over';
     charging = false;
+    if (mode === 'single') lastReward = Club.reward(score.home, score.away);
     sfx('whistle', 3, 0.3);
     showResult();
   }
@@ -382,6 +405,13 @@
     const again = document.getElementById('againBtn');
     again.textContent = 'Play again';
     again.disabled = false;
+    const rw = document.getElementById('rewardLine');
+    rw.classList.toggle('hidden', !(mode === 'single' && lastReward));
+    if (mode === 'single' && lastReward) {
+      rw.textContent = `+${lastReward.gain} pts · ${lastReward.total} pts in total` +
+        (lastReward.canBuy ? ' · You can open a pack in My Club!' : '') +
+        (lastReward.saved ? '' : " (this browser isn't saving them)");
+    }
     showPanel('over');
   }
 
@@ -418,7 +448,8 @@
   function passTo(p, t) {
     const tx = t.x + t.vx * 18, ty = t.y + t.vy * 18;
     const d = Math.hypot(tx - p.x, ty - p.y);
-    kick(p, Math.atan2(ty - p.y, tx - p.x), Math.min(16, 2.2 + d / 48));
+    const wobble = Math.max(0, 1.05 - p.m.pas) * 0.3 * rand(-1, 1);   // weaker passers are less accurate
+    kick(p, Math.atan2(ty - p.y, tx - p.x) + wobble, Math.min(16, 2.2 + d / 48));
   }
 
   // Your pass: teammate most in line with where you face (goalkeeper included)
@@ -484,15 +515,15 @@
     const inp = h.inp;
     const mag = Math.hypot(inp.x, inp.y);
     const sprinting = inp.sprint && mag > 0.1 && p.stamina > 0.02;
-    let speed = 3.4;
-    if (sprinting) { speed = 4.6; p.stamina = Math.max(0, p.stamina - 0.007); }
+    let speed = 3.4 * p.m.pac;
+    if (sprinting) { speed = 4.6 * p.m.pac; p.stamina = Math.max(0, p.stamina - 0.007 / p.m.def); }
     else p.stamina = Math.min(1, p.stamina + 0.0035);
     movePlayer(p, inp.x * speed, inp.y * speed, 0.2);
 
     // Each press is used up here, so a newly controlled player can't act on it again this frame
     if (inp.shoot) {
       inp.shoot = false;
-      if (inRange(p) && p.cd <= 0) kick(p, p.face, 7 + clamp(inp.shootCharge, 0, 1) * 12);
+      if (inRange(p) && p.cd <= 0) kick(p, p.face, (7 + clamp(inp.shootCharge, 0, 1) * 12) * p.m.sho);
     }
     if (inp.pass) {
       inp.pass = false;
@@ -522,7 +553,7 @@
     // Hold shape, sliding with the ball
     const bp = progress(p.team, ball.x);
     let ax = p.ax + (bp - 0.45) * 0.55;
-    ax = p.role === 'def' ? clamp(ax, 0.08, 0.6) : clamp(ax, 0.28, 0.88);
+    ax = p.role === 'def' ? clamp(ax, 0.08, 0.6) : p.role === 'mid' ? clamp(ax, 0.18, 0.75) : clamp(ax, 0.28, 0.88);
     let ty = F.y + p.ay * F.h;
     ty += (ball.y - ty) * 0.3;
     moveToward(p, toX(p.team, ax), ty, cfg.speed * 0.85);
@@ -540,7 +571,7 @@
       const toGoal = Math.hypot(goalX - ball.x, F.cy - ball.y);
       if (toGoal < 340 && (behind || p.stuck > 40)) {
         const ty = F.cy + rand(-1, 1) * (GOAL_W / 2 - 22);
-        kick(p, Math.atan2(ty - p.y, goalX - p.x) + rand(-1, 1) * cfg.aim, rand(14, 17));
+        kick(p, Math.atan2(ty - p.y, goalX - p.x) + rand(-1, 1) * cfg.aim, rand(14, 17) * p.m.sho);
         return;
       }
       const dir = TEAMS[p.team].dir;
@@ -589,7 +620,7 @@
 
     if (d <= REACH && p.cd <= 0 && Math.random() < 0.5) {
       const ang = (dir === 1 ? 0 : Math.PI) + (ball.y < F.cy ? -1 : 1) * dir * rand(0.2, 0.7);
-      kick(p, ang, rand(13, 15.5));
+      kick(p, ang, rand(13, 15.5) * p.m.sho);
       return;
     }
     if (inBox && (d < 130 || speed < 1.5)) {
@@ -612,8 +643,9 @@
         const a = players[i], b = players[j];
         const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy), m = PR * 2;
         if (d >= m || d === 0) continue;
-        const o = (m - d) / 2, nx = dx / d, ny = dy / d;
-        a.x -= nx * o; a.y -= ny * o; b.x += nx * o; b.y += ny * o;
+        const o = m - d, nx = dx / d, ny = dy / d;
+        const wa = a.m.def / (a.m.def + b.m.def);      // the stronger player (DEF) gets pushed less
+        a.x -= nx * o * (1 - wa); a.y -= ny * o * (1 - wa); b.x += nx * o * wa; b.y += ny * o * wa;
       }
     }
   }
@@ -768,7 +800,9 @@
       const h = controllerOf(p);
       if (!h) p.stamina = Math.min(1, p.stamina + 0.0035);
       if (state === 'goal') { movePlayer(p, 0, 0, 0.08); continue; }
-      const cfg = p.team === 'away' && mode === 'single' ? DIFF[difficulty] : TEAMMATE;
+      let cfg = p.team === 'away' && mode === 'single' ? DIFF[difficulty] : TEAMMATE;
+      if (p.m !== NEUTRAL) cfg = { speed: cfg.speed * p.m.pac, aim: cfg.aim * clamp(2 - p.m.sho, 0.5, 1.6),
+        react: clamp(cfg.react * p.m.pas, 0.05, 1), gk: cfg.gk * p.m.gk };
       if (h) controlPlayer(p, h);
       else if (p.role === 'gk') aiGK(p, cfg);
       else aiField(p, cfg);
@@ -1090,6 +1124,7 @@
     charging = false; charge = 0; clearLocalEv();
     const me = myPerson();
     localTeam = me ? me.team : 'away';
+    setupTeams(null);
     showPanel(null);
     setTeamNames();
     unlockAudio();
@@ -1255,6 +1290,7 @@
   }
 
   function teamName(team) {
+    if (mode === 'single') return team === 'home' ? Club.name() : 'Computer';
     if (!isOnline()) return team === 'home' ? 'Home' : 'Away';
     if (room && room.size === 4) return team === localTeam ? 'Your team' : 'Opponents';
     return team === localTeam ? 'You' : 'Friend';
@@ -1271,8 +1307,9 @@
     pausePanel.classList.toggle('hidden', name !== 'pause');
     overPanel.classList.toggle('hidden', name !== 'over');
     lobbyPanel.classList.toggle('hidden', name !== 'lobby');
+    document.getElementById('clubPanel').classList.toggle('hidden', name !== 'club');
     overlay.classList.toggle('hidden', !name);
-    const focus = { menu: 'startBtn', pause: 'resumeBtn', over: 'againBtn' }[name];
+    const focus = { menu: 'startBtn', pause: 'resumeBtn', over: 'againBtn', club: 'clubBack' }[name];
     if (focus) document.getElementById(focus).focus({ preventScroll: true });
     else if (document.activeElement) document.activeElement.blur();
   }
@@ -1289,6 +1326,16 @@
       b.textContent = 'Waiting for host…'; b.disabled = true;
     } else startMatch(mode === 'host' ? 'host' : 'single');
   });
+  function closeClub() { showPanel('menu'); document.getElementById('clubBtn').focus({ preventScroll: true }); }
+  Club.init(closeClub);
+  Club.setSound((name, a = 1) => {
+    unlockAudio();
+    if (name === 'riser') tone(180, 1, 'sawtooth', 0.04, 900);
+    else if (name === 'boom') { tone(110, 0.7, 'sine', 0.3, 35); crowd(1.2, 0.08 + 0.12 * a); }
+    else if (name === 'tick') tone(1300, 0.07, 'square', 0.04, 900);
+    else if (name === 'cheer') { crowd(2.6, 0.1 + 0.2 * a); if (a >= 0.8) playSfx('fanfare'); }
+  });
+  document.getElementById('clubBtn').addEventListener('click', () => { unlockAudio(); Club.open(); showPanel('club'); });
   document.getElementById('resumeBtn').addEventListener('click', togglePause);
   document.getElementById('quitBtn').addEventListener('click', enterMenu);
   document.getElementById('menuBtn').addEventListener('click', () => { leaveOnline(); enterMenu(); netMsg(''); });

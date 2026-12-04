@@ -20,6 +20,18 @@ On phones and tablets an on-screen joystick and buttons appear instead.
 
 Every match opens with an intro like a real match: the teams walk out of the tunnel behind the referee, line up, the referee tosses a coin to decide who kicks off, and everyone runs to their positions. Press **Space** or tap the pitch to skip it.
 
+## My Club
+
+Click **My Club** on the main menu to manage your team for matches against the computer.
+
+- **Players and OVR:** every player is a card with an overall rating (OVR) and four stats: PAC (speed), SHO (shot power), PAS (passing accuracy) and DEF (strength and stamina). Keepers have DIV, REF, POS and KIC instead. Better stats really change how your players play.
+- **Formation:** pick 2-2, 1-2-1, 2-1-1, 1-1-2 or 3-1. Click a player on the pitch, then another player or a card from your list, to swap them. Players out of position (red rating and a "!") play worse.
+- **Points:** finish a match against the computer to earn points: **250** for a win, **150** for a draw, **100** for a loss. Quitting a match early earns nothing.
+- **Packs:** 500 points buys a pack of 3 random players (bronze, silver, gold or a rare hero), opened with a reveal cut-scene. Sell players you don't need for points.
+- **Saving:** your club, points and record save in your browser automatically, so they're still there after you close the tab. They're kept per browser and device.
+
+Your club is only used against the computer. Online 1v1 and 2v2 always use the standard teams.
+
 ## Playing online with friends
 
 **1v1:** click **Host 1v1** and send your friend the 5-letter code. They type it into **Friend's code** and click **Join**, and the match starts.
@@ -32,4 +44,5 @@ Everyone sees their own team in blue. Rings show who is who: yellow is you, ligh
 
 - `index.html` - the page and menus
 - `style.css` - the look
+- `club.js` - My Club: player cards, formations, points, packs and saving
 - `script.js` - the game: physics, computer players, online play
