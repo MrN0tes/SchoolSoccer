@@ -61,21 +61,26 @@
   let state = 'kickoff';       // kickoff | play | goal | over
   let stateTimer = 1;
   // demo: AI vs AI behind the menu. single: you vs computer.
-  // host: you run the match online (Blue). guest: your friend's match drives yours (Red).
+  // host: you run the online match for everyone. guest: the host's match drives yours.
   let mode = 'demo';
   let localTeam = 'home';
   let paused = false;
   let difficulty = 'normal';
   let kickoffTeam = 'home';
   let goalTeam = null;
-  const ctrl = { home: null, away: null };       // player each person controls, per team
   const chasers = { home: null, away: null };
   const newInput = () => ({ x: 0, y: 0, sprint: false, shoot: false, shootCharge: 0, pass: false, switch: false });
-  const inputs = { home: newInput(), away: newInput() };
+  // Everyone playing, one entry per person: { sid, team, p: the player they control, inp, seq }.
+  // sid 0 is the host (or you, in single-player). In 1v1 there are two people; in 2v2 up to four.
+  let people = [];
+  let mySid = 0;
+  const other = team => team === 'home' ? 'away' : 'home';
+  const myPerson = () => people.find(h => h.sid === mySid) || null;
+  // Nobody controls a player in the demo match behind the menu and lobby
+  const controllerOf = p => isDemo() ? null : people.find(h => h.p === p) || null;
   const isDemo = () => mode === 'demo';
-  // Kit colours as drawn on this screen. The friend who joins plays the right-hand team, but sees it in
-  // blue and the host's team in red, so each of you is blue on your own screen.
-  const kit = team => TEAMS[mode === 'guest' ? (team === 'home' ? 'away' : 'home') : team];
+  // Kit colours as drawn on this screen: your own team is always blue on your screen.
+  const kit = team => TEAMS[localTeam === 'away' ? other(team) : team];
   const isOnline = () => mode === 'host' || mode === 'guest';
 
   for (const team of ['home', 'away']) {
@@ -207,17 +212,21 @@
     }
     const taker = players.find(p => p.team === kickTeam && p.role === 'fwd');
     taker.x = F.cx - TEAMS[kickTeam].dir * (PR + BR + 2); taker.y = F.cy;
-    const pick = team => team === kickTeam ? taker : players.find(p => p.team === team && p.role === 'fwd');
-    ctrl.home = isDemo() ? null : pick('home');
-    ctrl.away = mode === 'host' ? pick('away') : null;
-    inputs.home = newInput(); inputs.away = newInput();
+    // Give each person a player: the kick-off taker first, then the other forward, then defenders
+    for (const team of ['home', 'away']) {
+      const order = players.filter(p => p.team === team && p.role !== 'gk')
+        .sort((a, b) => (b === taker) - (a === taker) || (a.role === 'fwd' ? 0 : 1) - (b.role === 'fwd' ? 0 : 1));
+      people.filter(h => h.team === team).sort((a, b) => a.sid - b.sid).forEach((h, i) => { h.p = order[i] || null; });
+    }
+    for (const h of people) { const q = h.seq || 0; h.inp = newInput(); h.seq = q; }
     charging = false; charge = 0;
   }
 
   function startMatch(newMode) {
     unlockAudio();
     mode = newMode; paused = false;
-    localTeam = 'home';
+    if (newMode === 'single') { people = [{ sid: 0, team: 'home', p: null, inp: newInput(), seq: 0 }]; mySid = 0; }
+    localTeam = myPerson() ? myPerson().team : 'home';
     score = { home: 0, away: 0 };
     timeLeft = MATCH_SECONDS;
     kickoffTeam = 'home';
@@ -232,6 +241,7 @@
 
   function enterMenu() {
     mode = 'demo'; paused = false;
+    people = []; mySid = 0; localTeam = 'home';
     score = { home: 0, away: 0 };
     resetPositions('home');
     state = 'kickoff'; stateTimer = 1;
@@ -327,15 +337,15 @@
     return best;
   }
 
-  // Q: take over the teammate nearest the ball (goalkeeper included)
-  function switchCtrl(team) {
+  // Q: take over the teammate nearest the ball (goalkeeper included), skipping any a teammate controls
+  function switchCtrl(h) {
     let best = null, bd = Infinity;
     for (const p of players) {
-      if (p.team !== team || p === ctrl[team]) continue;
+      if (p.team !== h.team || controllerOf(p)) continue;
       const d = dist(p, ball);
       if (d < bd) { bd = d; best = p; }
     }
-    if (best) ctrl[team] = best;
+    if (best) h.p = best;
   }
 
   // ---------- Movement ----------
@@ -351,8 +361,9 @@
     movePlayer(p, dx / d * s, dy / d * s);
   }
 
-  // Moves a person-controlled player from an input (local keys, or your friend's over the network)
-  function controlPlayer(p, inp) {
+  // Moves a person-controlled player from their input (your keys, or a friend's over the network)
+  function controlPlayer(p, h) {
+    const inp = h.inp;
     const mag = Math.hypot(inp.x, inp.y);
     const sprinting = inp.sprint && mag > 0.1 && p.stamina > 0.02;
     let speed = 3.4;
@@ -368,9 +379,9 @@
     if (inp.pass) {
       inp.pass = false;
       const t = inRange(p) && p.cd <= 0 ? aimedTeammate(p) : null;
-      if (t) { passTo(p, t); ctrl[p.team] = t; }
+      if (t) { passTo(p, t); if (!controllerOf(t)) h.p = t; }   // a teammate's player stays theirs
     }
-    if (inp.switch) { inp.switch = false; switchCtrl(p.team); }
+    if (inp.switch) { inp.switch = false; switchCtrl(h); }
   }
 
   // ---------- AI ----------
@@ -380,7 +391,7 @@
       let best = null, bd = Infinity;
       for (const p of players) {
         // A person-controlled keeper counts: if they're nearest, no AI teammate runs in to take the ball
-        if (p.team !== team || (p.role === 'gk' && p !== ctrl[team])) continue;
+        if (p.team !== team || (p.role === 'gk' && !controllerOf(p))) continue;
         const d = Math.hypot(p.x - px, p.y - py);
         if (d < bd) { bd = d; best = p; }
       }
@@ -586,7 +597,7 @@
   // ---------- Main step (fixed 60 Hz) ----------
   function clearInputEvents() {
     clearLocalEv();
-    for (const t of ['home', 'away']) { inputs[t].shoot = inputs[t].pass = inputs[t].switch = false; }
+    for (const h of people) { if (h.inp) h.inp.shoot = h.inp.pass = h.inp.switch = false; }
   }
 
   function step() {
@@ -618,8 +629,9 @@
     }
 
     // Your own keys feed your team's input; a friend's arrive over the network
-    if (!isDemo()) {
-      const li = inputs[localTeam], a = localAxes();
+    const mine = myPerson();
+    if (!isDemo() && mine) {
+      const li = mine.inp, a = localAxes();
       li.x = a.x; li.y = a.y; li.sprint = a.sprint;
       if (localEv.shoot) { li.shoot = true; li.shootCharge = localEv.shootCharge; }
       if (localEv.pass) li.pass = true;
@@ -630,11 +642,11 @@
     computeChasers();
     for (const p of players) {
       if (p.cd > 0) p.cd--;
-      const controlled = p === ctrl[p.team];
-      if (!controlled) p.stamina = Math.min(1, p.stamina + 0.0035);
+      const h = controllerOf(p);
+      if (!h) p.stamina = Math.min(1, p.stamina + 0.0035);
       if (state === 'goal') { movePlayer(p, 0, 0, 0.08); continue; }
       const cfg = p.team === 'away' && mode === 'single' ? DIFF[difficulty] : TEAMMATE;
-      if (controlled) controlPlayer(p, inputs[p.team]);
+      if (h) controlPlayer(p, h);
       else if (p.role === 'gk') aiGK(p, cfg);
       else aiField(p, cfg);
     }
@@ -647,8 +659,7 @@
     clampPlayers();
     updateBall();
     for (const p of players) collideBall(p);
-    dribbleAssist(ctrl.home);
-    dribbleAssist(ctrl.away);
+    if (!isDemo()) for (const h of people) dribbleAssist(h.p);
     walls();
 
     if (state === 'play') {
@@ -660,14 +671,20 @@
   }
 
   // ---------- Online play (PeerJS) ----------
-  // The host runs the match and sends snapshots; the guest sends its controls and draws what it receives.
+  // The host runs the match and sends snapshots to everyone; each guest sends its controls and draws
+  // what it receives. 1v1: one friend joins and the match starts. 2v2: friends gather in a lobby first.
   const ID_PREFIX = 'tdsoccer-7q2v-';
   const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const PEER_OPTS = window.PEER_OPTIONS || {};
-  let peer = null, conn = null, joinTimer = null;
-  let sendTick = 0, lastHeard = 0;
-  let inSeq = 0, remoteSeq = 0, history = [];   // guest: inputs the host hasn't confirmed yet
   const TIMEOUT_MS = 10000;
+  let peer = null, joinTimer = null;
+  let room = null;                 // { role: 'host' | 'guest', size: 2 | 4, code }
+  let guests = [];                 // host: [{ conn, sid, lastHeard }]
+  let nextSid = 1;
+  let hostConn = null, hostHeard = 0;   // guest: connection to the host
+  let sendTick = 0;
+  let inSeq = 0, history = [];     // guest: inputs the host hasn't confirmed yet
+  let toast = null;                // { text, until } message shown on the pitch
 
   const $net = document.getElementById('netStatus');
   const $hostBox = document.getElementById('hostBox');
@@ -676,6 +693,9 @@
 
   const netMsg = (text, bad) => { $net.textContent = text; $net.classList.toggle('bad', !!bad); };
   const makeCode = () => Array.from({ length: 5 }, () => CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]).join('');
+  const showToast = text => { toast = { text, until: performance.now() + 3500 }; };
+  const nameOf = sid => sid === mySid ? 'You' : sid === 0 ? 'Host' : `Player ${sid + 1}`;
+  const teamCount = team => people.filter(h => h.team === team).length;
 
   function peerError(err) {
     const t = err && err.type;
@@ -692,17 +712,25 @@
     return false;
   }
 
+  function sendTo(c, m) {
+    if (!c || !c.open) return;
+    try { c.send(m); } catch (e) { /* channel closing */ }
+  }
+  const broadcast = m => { for (const g of guests) sendTo(g.conn, m); };
+  const send = m => sendTo(hostConn, m);    // guest -> host
+
   function leaveOnline() {
     clearTimeout(joinTimer);
-    if (conn && conn.open) { try { conn.send({ t: 'bye' }); } catch (e) { /* closing */ } }
-    const c = conn, p = peer;
-    conn = null; peer = null;                 // cleared first, so their close events are ignored
-    try { if (c) c.close(); } catch (e) { /* already closed */ }
+    const conns = [...guests.map(g => g.conn), hostConn].filter(Boolean);
+    const p = peer;
+    guests = []; hostConn = null; peer = null; room = null;   // cleared first, so close events are ignored
+    for (const c of conns) { sendTo(c, { t: 'bye' }); try { c.close(); } catch (e) { /* closed */ } }
     try { if (p) p.destroy(); } catch (e) { /* already gone */ }
     $hostBox.classList.add('hidden');
   }
 
-  function hostGame() {
+  // ----- Hosting -----
+  function hostGame(size) {
     if (!peerReady()) return;
     leaveOnline();
     const code = makeCode();
@@ -710,27 +738,151 @@
     netMsg('Creating a game…');
     p.on('open', () => {
       if (p !== peer) return;
-      $hostCode.textContent = code;
-      $hostBox.classList.remove('hidden');
-      netMsg('Send this code to your friend. Waiting for them to join…');
-    });
-    p.on('connection', c => {
-      if (p !== peer) return;
-      if (conn) {                              // already have a player: turn this one away
-        c.on('open', () => { c.send({ t: 'full' }); setTimeout(() => c.close(), 300); });
-        return;
+      room = { role: 'host', size, code };
+      mySid = 0; nextSid = 1;
+      people = [{ sid: 0, team: 'home', p: null, inp: newInput(), seq: 0 }];
+      if (size === 2) {
+        $hostCode.textContent = code;
+        $hostBox.classList.remove('hidden');
+        netMsg('Send this code to your friend. Waiting for them to join…');
+      } else {
+        netMsg('');
+        renderLobby();
+        showPanel('lobby');
       }
-      setupConn(c, 'host');
     });
+    p.on('connection', c => { if (p === peer) acceptGuest(c); });
     p.on('error', err => {
       if (p !== peer) return;
-      if (err.type === 'unavailable-id') return hostGame();   // code already taken: make another
-      if (conn && err.type !== 'peer-unavailable') return;    // signalling hiccup mid-match: keep playing
+      if (err.type === 'unavailable-id') return hostGame(size);   // code already taken: make another
+      if (guests.length && err.type !== 'peer-unavailable') return; // signalling hiccup mid-game: keep playing
       netMsg(peerError(err), true);
-      leaveOnline();
+      leaveOnline(); enterMenu();
     });
   }
 
+  function acceptGuest(c) {
+    c.on('open', () => {
+      if (!room || room.role !== 'host') { sendTo(c, { t: 'full', why: 'gone' }); return; }
+      if (mode === 'host' || people.length >= room.size) {
+        sendTo(c, { t: 'full', why: mode === 'host' ? 'started' : 'full' });
+        setTimeout(() => { try { c.close(); } catch (e) { /* closed */ } }, 300);
+        return;
+      }
+      const g = { conn: c, sid: nextSid++, lastHeard: performance.now() };
+      const team = teamCount('home') <= teamCount('away') && room.size === 4 ? 'home' : 'away';
+      guests.push(g);
+      people.push({ sid: g.sid, team: room.size === 2 ? 'away' : team, p: null, inp: newInput(), seq: 0 });
+      sendTo(c, { t: 'welcome', sid: g.sid, size: room.size });
+      if (room.size === 2) {
+        $hostBox.classList.add('hidden'); netMsg('');
+        startMatch('host');
+      } else {
+        lobbyChanged();
+      }
+    });
+    c.on('data', m => { const g = guests.find(x => x.conn === c); if (g) fromGuest(g, m); });
+    c.on('close', () => { const g = guests.find(x => x.conn === c); if (g) dropGuest(g); });
+    c.on('error', () => { const g = guests.find(x => x.conn === c); if (g) dropGuest(g); });
+  }
+
+  function fromGuest(g, m) {
+    if (!m || typeof m !== 'object') return;
+    g.lastHeard = performance.now();
+    if (m.t === 'bye') return dropGuest(g);
+    const h = people.find(x => x.sid === g.sid);
+    if (!h) return;
+    if (m.t === 'in') {
+      const q = +m.q || 0;
+      if (q >= (h.seq || 0)) {               // ignore an older movement that arrives late
+        h.seq = q;
+        h.inp.x = clamp(+m.x || 0, -1, 1); h.inp.y = clamp(+m.y || 0, -1, 1); h.inp.sprint = !!m.s;
+      }
+      if (m.sh !== undefined) { h.inp.shoot = true; h.inp.shootCharge = +m.sh || 0; }
+      if (m.pa) h.inp.pass = true;
+      if (m.sw) h.inp.switch = true;
+    } else if (m.t === 'team' && mode !== 'host') {
+      switchTeam(h);
+    } else if (m.t === 'again' && mode === 'host' && state === 'over') {
+      startMatch('host');
+    }
+  }
+
+  function dropGuest(g) {
+    if (!guests.includes(g)) return;
+    guests = guests.filter(x => x !== g);
+    people = people.filter(h => h.sid !== g.sid);
+    try { g.conn.close(); } catch (e) { /* closed */ }
+    if (!guests.length && (mode === 'host' || room.size === 2)) {
+      const size = room.size;
+      leaveOnline(); enterMenu();
+      netMsg(size === 4 ? 'Everyone left the game.' : 'Your friend left the game.', true);
+      return;
+    }
+    if (mode === 'host') {
+      const text = `${nameOf(g.sid)} left. The computer takes over their player.`;
+      showToast(text); broadcast({ t: 'note', text });
+    } else lobbyChanged();
+  }
+
+  function switchTeam(h) {
+    if (teamCount(other(h.team)) >= 2) return;   // that team is full
+    h.team = other(h.team);
+    lobbyChanged();
+  }
+
+  function lobbyChanged() {
+    broadcast({ t: 'lobby', people: people.map(h => [h.sid, h.team === 'away' ? 1 : 0]), code: room.code });
+    renderLobby();
+  }
+
+  // ----- Lobby panel (2v2) -----
+  const $lobbyCode = document.getElementById('lobbyCode');
+  const $lobbyMine = document.getElementById('lobbyMine');
+  const $lobbyThem = document.getElementById('lobbyThem');
+  const $lobbyNote = document.getElementById('lobbyNote');
+  const $lobbyStart = document.getElementById('lobbyStart');
+
+  function renderLobby() {
+    if (!room) return;
+    const me = myPerson();
+    localTeam = me ? me.team : 'home';
+    $lobbyCode.textContent = room.code || '-----';
+    const fill = (el, team) => {
+      const list = people.filter(h => h.team === team).sort((a, b) => a.sid - b.sid);
+      const rows = [0, 1].map(i => {
+        const h = list[i];
+        const li = document.createElement('li');
+        li.textContent = h ? nameOf(h.sid) : 'Computer';
+        li.className = h ? (h.sid === mySid ? 'me' : '') : 'cpu';
+        return li;
+      });
+      el.replaceChildren(...rows);
+    };
+    fill($lobbyMine, localTeam);
+    fill($lobbyThem, other(localTeam));
+    document.querySelector('.tcol.mine').style.setProperty('--kit', kit(localTeam).color);
+    document.querySelector('.tcol.them').style.setProperty('--kit', kit(other(localTeam)).color);
+    const isHost = room.role === 'host';
+    $lobbyStart.classList.toggle('hidden', !isHost);
+    $lobbyStart.disabled = guests.length === 0;
+    document.getElementById('lobbySwitch').disabled = teamCount(other(localTeam)) >= 2;
+    $lobbyNote.textContent = isHost
+      ? (guests.length ? 'Start when everyone is in. Empty spots are played by the computer.'
+                       : 'Send the code to up to three friends.')
+      : 'Waiting for the host to start the match…';
+  }
+
+  document.getElementById('lobbySwitch').addEventListener('click', () => {
+    if (!room) return;
+    if (room.role === 'host') switchTeam(myPerson());
+    else send({ t: 'team' });
+  });
+  $lobbyStart.addEventListener('click', () => { if (room && room.role === 'host' && guests.length) startMatch('host'); });
+  document.getElementById('lobbyLeave').addEventListener('click', () => { leaveOnline(); enterMenu(); netMsg(''); });
+  document.getElementById('lobbyCopy').addEventListener('click', e => copyCode(room ? room.code : '', e.currentTarget));
+
+  // ----- Joining -----
   function joinGame() {
     const code = $codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (code.length < 5) { netMsg('Enter the 5-character code your friend sent you.', true); return; }
@@ -740,88 +892,79 @@
     netMsg('Connecting…');
     p.on('open', () => {
       if (p !== peer) return;
-      setupConn(p.connect(ID_PREFIX + code, { reliable: true, serialization: 'json' }), 'guest');
+      const c = hostConn = p.connect(ID_PREFIX + code, { reliable: true, serialization: 'json' });
+      c.on('open', () => { if (c === hostConn) hostHeard = performance.now(); });
+      c.on('data', m => { if (c === hostConn) fromHost(m); });
+      c.on('close', () => { if (c === hostConn) hostLost(); });
+      c.on('error', () => { if (c === hostConn) hostLost(); });
       joinTimer = setTimeout(() => {
-        if (p === peer && mode !== 'guest') { netMsg("Couldn't connect to that game. Check the code and try again.", true); leaveOnline(); }
+        if (p === peer && !room) { netMsg("Couldn't connect to that game. Check the code and try again.", true); leaveOnline(); }
       }, 15000);
     });
     p.on('error', err => {
       if (p !== peer) return;
-      if (mode === 'guest' && err.type !== 'peer-unavailable') return;
+      if (room && err.type !== 'peer-unavailable') return;
       netMsg(peerError(err), true);
       leaveOnline();
     });
   }
 
-  function setupConn(c, role) {
-    conn = c;
-    c.on('open', () => {
-      if (c !== conn) return;
+  function hostLost() {
+    const size = room ? room.size : 2;
+    leaveOnline(); enterMenu();
+    netMsg(size === 2 ? 'Your friend left the game.' : 'The host left the game.', true);
+  }
+
+  function fromHost(m) {
+    if (!m || typeof m !== 'object') return;
+    hostHeard = performance.now();
+    if (m.t === 'bye') return hostLost();
+    if (m.t === 'full') {
+      leaveOnline(); enterMenu();
+      netMsg(m.why === 'started' ? 'That game has already started.' : 'That game is full.', true);
+      return;
+    }
+    if (m.t === 'welcome') {
       clearTimeout(joinTimer);
       netMsg('');
-      $hostBox.classList.add('hidden');
-      lastHeard = performance.now();
-      inSeq = remoteSeq = 0; history = [];
-      if (role === 'host') startMatch('host');
-      else startGuest();
-    });
-    c.on('data', m => { if (c === conn) onData(m); });
-    c.on('close', () => { if (c === conn) onDisconnect(); });
-    c.on('error', () => { if (c === conn) onDisconnect(); });
-  }
-
-  function onDisconnect() {
-    const wasPlaying = isOnline();
-    leaveOnline();
-    enterMenu();
-    netMsg(wasPlaying ? 'Your friend left the game.' : 'Connection closed.', true);
-  }
-
-  function send(m) {
-    if (!conn || !conn.open) return;
-    try { conn.send(m); } catch (e) { /* channel closing */ }
-  }
-
-  function onData(m) {
-    if (!m || typeof m !== 'object') return;
-    lastHeard = performance.now();
-    if (m.t === 'bye') return onDisconnect();
-    if (mode === 'host') {
-      if (m.t === 'in') {
-        const ri = inputs.away, q = +m.q || 0;
-        if (q >= remoteSeq) {                 // ignore an older movement that arrives late
-          remoteSeq = q;
-          ri.x = clamp(+m.x || 0, -1, 1); ri.y = clamp(+m.y || 0, -1, 1); ri.sprint = !!m.s;
-        }
-        if (m.sh !== undefined) { ri.shoot = true; ri.shootCharge = +m.sh || 0; }
-        if (m.pa) ri.pass = true;
-        if (m.sw) ri.switch = true;
-      } else if (m.t === 'again' && state === 'over') {
-        startMatch('host');
-      }
-    } else if (mode === 'guest' || conn) {
-      if (m.t === 's') applySnapshot(m);
-      else if (m.t === 'full') { leaveOnline(); enterMenu(); netMsg('That game already has two players.', true); }
+      mySid = +m.sid || 0;
+      room = { role: 'guest', size: m.size === 4 ? 4 : 2, code: '' };
+      inSeq = 0; history = [];
+      if (room.size === 2) startGuest();      // 1v1: the match starts straight away
+      return;
+    }
+    if (!room) return;
+    if (m.t === 'lobby' && Array.isArray(m.people)) {
+      people = m.people.map(([sid, t]) => ({ sid: +sid, team: t ? 'away' : 'home', p: null }));
+      room.code = String(m.code || '');
+      if (mode !== 'guest') { renderLobby(); showPanel('lobby'); }
+    } else if (m.t === 's') {
+      if (mode !== 'guest') startGuest();
+      applySnapshot(m);
+    } else if (m.t === 'note') {
+      showToast(String(m.text || ''));
     }
   }
 
   function startGuest() {
     mode = 'guest'; paused = false;
-    localTeam = 'away';
     charging = false; charge = 0; clearLocalEv();
+    const me = myPerson();
+    localTeam = me ? me.team : 'away';
     showPanel(null);
     setTeamNames();
     unlockAudio();
   }
 
   function snapshot() {
-    const idx = p => p ? players.indexOf(p) : -1;
     const m = {
       t: 's',
       p: players.map(p => [r1(p.x), r1(p.y), r2(p.vx), r2(p.vy), r2(p.face), r2(p.stamina)]),
       b: [r1(ball.x), r1(ball.y), r2(ball.vx), r2(ball.vy), r2(ball.spin)],
       st: state, tm: r2(stateTimer), tl: r2(timeLeft),
-      sc: [score.home, score.away], c: [idx(ctrl.home), idx(ctrl.away)], g: goalTeam, a: remoteSeq
+      sc: [score.home, score.away], g: goalTeam,
+      // each person: [sid, team, player they control, last input of theirs the host has used]
+      h: people.map(h => [h.sid, h.team === 'away' ? 1 : 0, players.indexOf(h.p), h.seq || 0])
     };
     if (pendingSfx.length) { m.ev = pendingSfx; pendingSfx = []; }
     return m;
@@ -830,7 +973,7 @@
   function hostTick() {
     sendTick++;
     const every = state === 'over' ? 20 : 2;       // ~30 snapshots a second while playing
-    if (sendTick % every === 0 || pendingSfx.length) send(snapshot());
+    if (sendTick % every === 0 || pendingSfx.length) broadcast(snapshot());
   }
 
   // Guest: move your own player straight away from your keys, instead of waiting for the host
@@ -856,20 +999,23 @@
     timeLeft = +m.tl || 0;
     if (Array.isArray(m.sc)) { score.home = +m.sc[0] || 0; score.away = +m.sc[1] || 0; }
     goalTeam = m.g === 'home' || m.g === 'away' ? m.g : null;
-    if (Array.isArray(m.c)) {
-      ctrl.home = players[m.c[0]] || null;
-      ctrl.away = players[m.c[1]] || null;
+    let ack = 0;
+    if (Array.isArray(m.h)) {
+      people = m.h.map(([sid, t, pi, q]) => ({ sid: +sid, team: t ? 'away' : 'home', p: players[pi] || null }));
+      const mine = m.h.find(e => +e[0] === mySid);
+      if (mine) ack = +mine[3] || 0;
     }
+    const me = myPerson();
+    if (me && me.team !== localTeam) { localTeam = me.team; setTeamNames(); }
 
     // Replay the moves the host hasn't seen yet, so your player stays where your keys put it
-    const ack = +m.a || 0;
     history = history.filter(h => h.q > ack);
-    const me = ctrl[localTeam];
-    if (me && state === 'play') {
-      const sx = me.x, sy = me.y;
+    const mp = me && me.p;
+    if (mp && state === 'play') {
+      const sx = mp.x, sy = mp.y;
       const atFeet = Math.hypot(ball.x - sx, ball.y - sy) < PR + BR + 14;
-      for (const h of history) predictMove(me, h.x, h.y, h.s);
-      if (atFeet) { ball.x += me.x - sx; ball.y += me.y - sy; }   // the ball you're dribbling comes too
+      for (const h of history) predictMove(mp, h.x, h.y, h.s);
+      if (atFeet) { ball.x += mp.x - sx; ball.y += mp.y - sy; }   // the ball you're dribbling comes too
     } else history = [];
 
     // Hide small corrections by easing from where things were drawn; big ones (kickoff) just jump
@@ -900,7 +1046,7 @@
     send(msg);
     clearLocalEv();
 
-    const me = ctrl[localTeam];
+    const me = myPerson() && myPerson().p;
     if (state === 'play' && me) {
       history.push({ q: inSeq, x: msg.x, y: msg.y, s: a.sprint });
       if (history.length > 180) history.shift();
@@ -927,19 +1073,21 @@
     if (state === 'kickoff' || state === 'goal') stateTimer -= 1 / 60;
   }
 
-  document.getElementById('hostBtn').addEventListener('click', hostGame);
+  function copyCode(code, btn) {
+    const done = ok => { btn.textContent = ok ? 'Copied' : 'Copy it by hand'; setTimeout(() => { btn.textContent = 'Copy'; }, 1600); };
+    try { navigator.clipboard.writeText(code).then(() => done(true), () => done(false)); } catch (e) { done(false); }
+  }
+
+  document.getElementById('hostBtn').addEventListener('click', () => hostGame(2));
+  document.getElementById('host2Btn').addEventListener('click', () => hostGame(4));
   document.getElementById('joinBtn').addEventListener('click', joinGame);
   $codeInput.addEventListener('keydown', e => { if (e.key === 'Enter') joinGame(); });
   $codeInput.addEventListener('input', () => {
     const v = $codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
     if (v !== $codeInput.value) $codeInput.value = v;
   });
-  document.getElementById('cancelHostBtn').addEventListener('click', () => { leaveOnline(); netMsg(''); });
-  document.getElementById('copyBtn').addEventListener('click', () => {
-    const code = $hostCode.textContent, btn = document.getElementById('copyBtn');
-    const done = ok => { btn.textContent = ok ? 'Copied' : 'Copy it by hand'; setTimeout(() => { btn.textContent = 'Copy'; }, 1600); };
-    try { navigator.clipboard.writeText(code).then(() => done(true), () => done(false)); } catch (e) { done(false); }
-  });
+  document.getElementById('cancelHostBtn').addEventListener('click', () => { leaveOnline(); enterMenu(); netMsg(''); });
+  document.getElementById('copyBtn').addEventListener('click', e => copyCode($hostCode.textContent, e.currentTarget));
 
   // ---------- HUD & panels ----------
   const $scoreHome = document.getElementById('scoreHome');
@@ -949,6 +1097,7 @@
   const menuPanel = document.getElementById('menuPanel');
   const pausePanel = document.getElementById('pausePanel');
   const overPanel = document.getElementById('overPanel');
+  const lobbyPanel = document.getElementById('lobbyPanel');
   let hudKey = '';
 
   function updateHUD(force) {
@@ -963,10 +1112,14 @@
     $clock.classList.toggle('low', !isDemo() && t <= 10);
   }
 
+  function teamName(team) {
+    if (!isOnline()) return team === 'home' ? 'Home' : 'Away';
+    if (room && room.size === 4) return team === localTeam ? 'Your team' : 'Opponents';
+    return team === localTeam ? 'You' : 'Friend';
+  }
   function setTeamNames() {
-    const names = mode === 'host' ? ['You', 'Friend'] : mode === 'guest' ? ['Friend', 'You'] : ['Home', 'Away'];
-    document.querySelector('.team.home .name').textContent = names[0];
-    document.querySelector('.team.away .name').textContent = names[1];
+    document.querySelector('.team.home .name').textContent = teamName('home');
+    document.querySelector('.team.away .name').textContent = teamName('away');
     document.querySelector('.team.home .kit').style.background = kit('home').color;
     document.querySelector('.team.away .kit').style.background = kit('away').color;
   }
@@ -975,6 +1128,7 @@
     menuPanel.classList.toggle('hidden', name !== 'menu');
     pausePanel.classList.toggle('hidden', name !== 'pause');
     overPanel.classList.toggle('hidden', name !== 'over');
+    lobbyPanel.classList.toggle('hidden', name !== 'lobby');
     overlay.classList.toggle('hidden', !name);
     const focus = { menu: 'startBtn', pause: 'resumeBtn', over: 'againBtn' }[name];
     if (focus) document.getElementById(focus).focus({ preventScroll: true });
@@ -995,7 +1149,7 @@
   });
   document.getElementById('resumeBtn').addEventListener('click', togglePause);
   document.getElementById('quitBtn').addEventListener('click', enterMenu);
-  document.getElementById('menuBtn').addEventListener('click', () => { leaveOnline(); netMsg(''); enterMenu(); });
+  document.getElementById('menuBtn').addEventListener('click', () => { leaveOnline(); enterMenu(); netMsg(''); });
 
   // ---------- Rendering ----------
   const pitch = document.createElement('canvas');
@@ -1042,11 +1196,12 @@
     const T = kit(p.team);
     const body = p.role === 'gk' ? T.gk : T.color;
     const edge = p.role === 'gk' ? T.gkDark : T.dark;
-    if (p === ctrl[p.team]) {
-      // Yellow ring: you. White ring: your friend.
-      const mine = p.team === localTeam;
+    const h = controllerOf(p);
+    if (h) {
+      // Yellow ring: you. Light blue: a teammate. White: an opponent.
+      const mine = h.sid === mySid, mate = !mine && h.team === localTeam;
       const pulse = 1 + Math.sin(now / 160) * 0.08;
-      ctx.strokeStyle = mine ? '#ffe066' : 'rgba(255,255,255,0.85)';
+      ctx.strokeStyle = mine ? '#ffe066' : mate ? '#8fd3ff' : 'rgba(255,255,255,0.85)';
       ctx.lineWidth = mine ? 3 : 2;
       ctx.beginPath(); ctx.arc(p.x, p.y, (PR + 7) * (mine ? pulse : 1), 0, TAU); ctx.stroke();
     }
@@ -1151,16 +1306,29 @@
     drawBall();
     drawGoal(F.x, 1);
     drawGoal(F.r, -1);
-    const me = ctrl[localTeam];
+    const me = myPerson() && myPerson().p;
     if (me && !isDemo()) drawLocalUI(me);
 
     if (state === 'goal' && !isDemo() && goalTeam) {
-      const who = isOnline() ? (goalTeam === localTeam ? 'You score' : 'Your friend scores') : `${kit(goalTeam).label} scores`;
+      const big = room && room.size === 4, ours = goalTeam === localTeam;
+      const who = !isOnline() ? `${kit(goalTeam).label} scores`
+        : big ? (ours ? 'Your team scores' : 'Opponents score')
+        : (ours ? 'You score' : 'Your friend scores');
       banner('GOAL!', who, kit(goalTeam).color, 2.4 - stateTimer);
     } else if (state === 'kickoff' && !isDemo()) {
       ctx.globalAlpha = clamp(stateTimer, 0, 1);
       banner('', isOnline() ? `Kick off · you're ${kit(localTeam).label}` : 'Kick off', '#fff', 1);
       ctx.globalAlpha = 1;
+    }
+    if (toast && performance.now() < toast.until) {
+      ctx.save();
+      ctx.font = '600 22px Barlow, system-ui, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      const w = ctx.measureText(toast.text).width + 36;
+      ctx.fillStyle = 'rgba(8,16,12,0.82)';
+      ctx.beginPath(); ctx.roundRect(F.cx - w / 2, F.y + 14, w, 40, 10); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.fillText(toast.text, F.cx, F.y + 34);
+      ctx.restore();
     }
     if (eased) shiftDrawn(-1);
   }
@@ -1189,13 +1357,17 @@
   // Online matches must keep running when the tab is in the background (browsers stop drawing hidden
   // tabs and slow their timers right down), or your friend's game freezes. A worker's timer keeps going.
   function onlineTick() {
-    if (!isOnline()) return;
+    if (!room) return;
     advance();
     const now = performance.now();
-    if (conn && now - lastBeat > 1000) {
-      lastBeat = now;
+    if (now - lastBeat < 1000) return;
+    lastBeat = now;
+    if (room.role === 'host') {
+      broadcast({ t: 'hb' });
+      for (const g of [...guests]) if (now - g.lastHeard > TIMEOUT_MS) dropGuest(g);
+    } else if (hostConn) {
       send({ t: 'hb' });
-      if (now - lastHeard > TIMEOUT_MS) onDisconnect();
+      if (hostHeard && now - hostHeard > TIMEOUT_MS) hostLost();
     }
   }
   try {

@@ -18,12 +18,13 @@ A top-down five-a-side soccer game that runs in the browser. Play the computer, 
 
 On phones and tablets an on-screen joystick and buttons appear instead.
 
-## Playing online with a friend
+## Playing online with friends
 
-1. Click **Host a game** and send your friend the 5-letter code.
-2. Your friend types the code into **Friend's code** and clicks **Join**.
+**1v1:** click **Host 1v1** and send your friend the 5-letter code. They type it into **Friend's code** and click **Join**, and the match starts.
 
-Each of you sees yourself in blue. Online play uses [PeerJS](https://peerjs.com/), so it needs an internet connection.
+**2v2:** click **Host 2v2** and send the code to up to three friends. Everyone who joins appears in the lobby; anyone can **Switch team** while there's room. The host clicks **Start match**. Empty spots are played by the computer, so you can also play 2v1.
+
+Everyone sees their own team in blue. Rings show who is who: yellow is you, light blue is a teammate, white is an opponent. If someone leaves mid-match, the computer takes over their player. Online play uses [PeerJS](https://peerjs.com/), so it needs an internet connection.
 
 ## Files
 

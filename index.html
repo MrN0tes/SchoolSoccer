@@ -32,7 +32,7 @@
       <div id="overlay">
         <section class="panel" id="menuPanel">
           <h1>Top-Down Soccer</h1>
-          <p class="lead">Five-a-side, three minutes. Play the computer, or a friend online.</p>
+          <p class="lead">Five-a-side, three minutes. Play the computer, or friends online in 1v1 or 2v2.</p>
           <div class="diff" role="group" aria-label="Difficulty">
             <button type="button" data-diff="easy">Easy</button>
             <button type="button" data-diff="normal" class="active">Normal</button>
@@ -40,8 +40,11 @@
           </div>
           <button type="button" id="startBtn" class="primary">Kick off</button>
           <div class="online">
-            <p class="label">Play online with a friend</p>
-            <button type="button" id="hostBtn" class="wide">Host a game</button>
+            <p class="label">Play online with friends</p>
+            <div class="hostrow">
+              <button type="button" id="hostBtn">Host 1v1</button>
+              <button type="button" id="host2Btn">Host 2v2</button>
+            </div>
             <div id="hostBox" class="hostbox hidden">
               <span>Your code</span>
               <strong id="hostCode">-----</strong>
@@ -62,6 +65,25 @@
             <li><kbd>Q</kbd> Switch player</li>
             <li><kbd>P</kbd> Pause &middot; <kbd>M</kbd> Mute</li>
           </ul>
+        </section>
+
+        <section class="panel hidden" id="lobbyPanel">
+          <h2>2v2 lobby</h2>
+          <div class="hostbox lobbycode">
+            <span>Game code</span>
+            <strong id="lobbyCode">-----</strong>
+            <button type="button" id="lobbyCopy">Copy</button>
+          </div>
+          <div class="teams">
+            <div class="tcol mine"><h3>Your team</h3><ul id="lobbyMine"></ul></div>
+            <div class="tcol them"><h3>Opponents</h3><ul id="lobbyThem"></ul></div>
+          </div>
+          <p id="lobbyNote" class="status" role="status" aria-live="polite"></p>
+          <button type="button" id="lobbyStart" class="primary">Start match</button>
+          <div class="hostrow">
+            <button type="button" id="lobbySwitch">Switch team</button>
+            <button type="button" id="lobbyLeave">Leave</button>
+          </div>
         </section>
 
         <section class="panel hidden" id="pausePanel">

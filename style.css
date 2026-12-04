@@ -164,6 +164,20 @@ button.wide { width: 100%; }
 .hostbox strong { font: 700 34px/1 "Teko", sans-serif; letter-spacing: 0.18em; color: var(--led); text-align: center; }
 .hostbox button { min-height: 40px; padding: 0 12px; font-size: 14px; }
 .hostbox.hidden { display: none; }
+/* Host buttons and 2v2 lobby */
+.hostrow { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.panel > .hostrow { margin-top: 8px; }
+.lobbycode { grid-template-columns: auto minmax(0, 1fr) auto; margin: 8px 0 14px; }
+.teams { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; text-align: left; }
+.tcol { padding: 10px 12px; background: #0a140f; border: 1px solid var(--line); border-top: 4px solid var(--kit, var(--home)); border-radius: 10px; }
+.tcol h3 { margin: 0 0 6px; font: 600 24px/1 "Teko", sans-serif; letter-spacing: 0.03em; }
+.tcol ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.tcol li { font-size: 15px; font-weight: 600; }
+.tcol li.me { color: var(--led); }
+.tcol li.cpu { color: var(--muted); font-weight: 400; font-style: italic; }
+#lobbyNote { margin: 12px 0 2px; text-align: center; }
+.hidden { display: none !important; }
+
 .status { margin: 0; min-height: 1.4em; font-size: 14px; color: var(--muted); text-align: left; }
 .status.bad { color: #ff8a7a; }
 button:disabled { opacity: 0.6; cursor: default; }
