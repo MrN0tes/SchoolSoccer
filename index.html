@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Top-Down Soccer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Teko:wght@500;600;700&family=Barlow:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main id="game">
+    <header id="hud" aria-live="polite">
+      <div class="team home">
+        <span class="kit" aria-hidden="true"></span>
+        <span class="name">Home</span>
+      </div>
+      <div class="board">
+        <div class="score"><span id="scoreHome">0</span><span class="dash">:</span><span id="scoreAway">0</span></div>
+        <div id="clock">3:00</div>
+      </div>
+      <div class="team away">
+        <span class="name">Away</span>
+        <span class="kit" aria-hidden="true"></span>
+      </div>
+    </header>
+
+    <div id="stage">
+      <canvas id="pitch" width="1100" height="700" aria-label="Soccer pitch"></canvas>
+
+      <div id="overlay">
+        <section class="panel" id="menuPanel">
+          <h1>Top-Down Soccer</h1>
+          <p class="lead">Five-a-side, three minutes. Play the computer, or a friend online.</p>
+          <div class="diff" role="group" aria-label="Difficulty">
+            <button type="button" data-diff="easy">Easy</button>
+            <button type="button" data-diff="normal" class="active">Normal</button>
+            <button type="button" data-diff="hard">Hard</button>
+          </div>
+          <button type="button" id="startBtn" class="primary">Kick off</button>
+          <div class="online">
+            <p class="label">Play online with a friend</p>
+            <button type="button" id="hostBtn" class="wide">Host a game</button>
+            <div id="hostBox" class="hostbox hidden">
+              <span>Your code</span>
+              <strong id="hostCode">-----</strong>
+              <button type="button" id="copyBtn">Copy</button>
+              <button type="button" id="cancelHostBtn">Cancel</button>
+            </div>
+            <div class="join">
+              <input id="codeInput" type="text" inputmode="text" maxlength="5" placeholder="Friend's code" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Friend's game code">
+              <button type="button" id="joinBtn">Join</button>
+            </div>
+            <p id="netStatus" class="status" role="status" aria-live="polite"></p>
+          </div>
+          <ul class="controls">
+            <li><kbd>WASD</kbd> / <kbd>Arrows</kbd> Move</li>
+            <li><kbd>Shift</kbd> Sprint</li>
+            <li><kbd>Space</kbd> Hold to charge, release to shoot</li>
+            <li><kbd>E</kbd> Pass</li>
+            <li><kbd>Q</kbd> Switch player</li>
+            <li><kbd>P</kbd> Pause &middot; <kbd>M</kbd> Mute</li>
+          </ul>
+        </section>
+
+        <section class="panel hidden" id="pausePanel">
+          <h2>Paused</h2>
+          <button type="button" id="resumeBtn" class="primary">Resume</button>
+          <button type="button" id="quitBtn">Quit to menu</button>
+        </section>
+
+        <section class="panel hidden" id="overPanel">
+          <h2 id="resultTitle">Full time</h2>
+          <p id="resultScore" class="final"></p>
+          <button type="button" id="againBtn" class="primary">Play again</button>
+          <button type="button" id="menuBtn">Menu</button>
+        </section>
+      </div>
+    </div>
+
+    <p id="help">Space: shoot &middot; E: pass &middot; Q: switch &middot; Shift: sprint &middot; P: pause</p>
+
+    <div id="touch" aria-hidden="true">
+      <div id="stick"><div id="knob"></div></div>
+      <div class="tbtns">
+        <button type="button" id="tSwitch">Switch</button>
+        <button type="button" id="tSprint">Sprint</button>
+        <button type="button" id="tPass">Pass</button>
+        <button type="button" id="tShoot" class="big">Shoot</button>
+      </div>
+    </div>
+  </main>
+  <script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
