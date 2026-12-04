@@ -287,6 +287,10 @@ kbd {
 .slotpos { font: 600 12px/1 "Barlow", sans-serif; color: #fff; background: rgba(0, 0, 0, 0.45); padding: 2px 6px; border-radius: 6px; }
 .slot.sel .card, .tilewrap.sel .card { outline: 3px solid var(--led); outline-offset: 2px; }
 
+.clubactions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 10px 0 6px; }
+#equipBest { border-color: var(--led); color: var(--led); }
+#resetClub { color: #ff8a7a; }
+#resetClub.armed { background: #7d1d21; border-color: #e5484d; color: #fff; }
 .store {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px;
   padding: 10px 12px; margin-bottom: 10px; border-radius: 10px;

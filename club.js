@@ -71,6 +71,23 @@ window.Club = (() => {
   // ---------- Save data ----------
   let data = null;
 
+  // Secret: name your club "opensesame" for 1,000,000 pts to spend. It's a separate balance: rename the
+  // club and your real points come back untouched; use the name again and it's a fresh 1,000,000.
+  const CHEAT_NAME = 'opensesame', CHEAT_PTS = 1000000;
+  const cheatOn = () => data.name.trim().toLowerCase() === CHEAT_NAME;
+  const pts = () => cheatOn() ? data.cheatPts : data.pts;
+  function addPts(n) {
+    if (cheatOn()) data.cheatPts = Math.max(0, data.cheatPts + n);
+    else data.pts = Math.max(0, data.pts + n);
+  }
+  function setName(name) {
+    const was = cheatOn();
+    data.name = name;
+    if (cheatOn() && !was) data.cheatPts = CHEAT_PTS;
+    if (!cheatOn()) delete data.cheatPts;
+  }
+  const fmt = n => n.toLocaleString('en-US');
+
   function fresh() {
     data = { v: 1, name: 'My Club', pts: 0, record: { w: 0, d: 0, l: 0 }, packsOpened: 0, nextId: 1, cards: [], formation: '2-2', squad: [] };
     const starters = [makeCard(58, 'GK'), makeCard(55, 'DEF'), makeCard(56, 'DEF'), makeCard(60, 'FWD'), makeCard(57, 'FWD')];
@@ -91,6 +108,8 @@ window.Club = (() => {
         data = d;
         if (!FORMATIONS[data.formation]) data.formation = '2-2';
         data.pts = Math.max(0, Math.floor(+data.pts || 0));
+        if (typeof data.name !== 'string') data.name = 'My Club';
+        if (cheatOn() && typeof data.cheatPts !== 'number') data.cheatPts = CHEAT_PTS;
         data.record = data.record || { w: 0, d: 0, l: 0 };
         data.nextId = Math.max(+data.nextId || 0, ...data.cards.map(c => c.id + 1));
         return;
@@ -163,11 +182,11 @@ window.Club = (() => {
   function reward(mine, theirs) {
     const result = mine > theirs ? 'win' : mine < theirs ? 'loss' : 'draw';
     const gain = REWARD[result];
-    data.pts += gain;
+    addPts(gain);
     data.record[result[0]]++;
     save();
     refreshMenu();
-    return { gain, total: data.pts, canBuy: data.pts >= PACK_PRICE, saved: !saveFailed };
+    return { gain, total: fmt(pts()), canBuy: pts() >= PACK_PRICE, saved: !saveFailed };
   }
 
   // ---------- Card drawing ----------
@@ -218,13 +237,13 @@ window.Club = (() => {
 
   function render() {
     $('clubName').value = data.name;
-    $('clubPts').textContent = data.pts;
+    $('clubPts').textContent = fmt(pts());
     $('clubRecord').textContent = `W${data.record.w} D${data.record.d} L${data.record.l}`;
     $('clubOvr').textContent = teamOvr();
     $('clubCount').textContent = data.cards.length;
     const buy = $('buyPack');
-    buy.disabled = data.pts < PACK_PRICE;
-    buy.textContent = data.pts < PACK_PRICE ? `Need ${PACK_PRICE - data.pts} more pts` : `Open pack · ${PACK_PRICE} pts`;
+    buy.disabled = pts() < PACK_PRICE;
+    buy.textContent = pts() < PACK_PRICE ? `Need ${PACK_PRICE - pts()} more pts` : `Open pack · ${PACK_PRICE} pts`;
 
     // Formation buttons
     const fr = $('formRow');
@@ -272,7 +291,7 @@ window.Club = (() => {
         sell.addEventListener('click', () => {
           if (confirmSell !== c.id) { confirmSell = c.id; render(); return; }
           data.cards = data.cards.filter(x => x.id !== c.id);
-          data.pts += price; confirmSell = null; save();
+          addPts(price); confirmSell = null; save();
           setHint(`Sold ${c.name} for ${price} pts.`);
           render(); refreshMenu();
         });
@@ -321,11 +340,59 @@ window.Club = (() => {
     setHint(`${c.name} in for ${out.name}.` + (penalty(c.pos, pos) ? ` ${c.pos} playing ${pos}: rated ${effOvr(c, pos)} there.` : ''));
   }
 
+  // Equip best: the five cards that give the highest team OVR in the current formation.
+  // Only the top five cards of each position can be in the best team, so try every way of placing those.
+  function equipBest() {
+    const slots = slotsOf(data.formation), before = teamOvr();
+    const cand = [];
+    for (const pos of Object.keys(STAT_BIAS)) cand.push(...data.cards.filter(c => c.pos === pos).sort((a, b) => b.ovr - a.ovr).slice(0, 5));
+    // Current players first, so a tie keeps the team you already have
+    cand.sort((a, b) => data.squad.includes(b.id) - data.squad.includes(a.id));
+    const top = Math.max(...cand.map(c => c.ovr));
+    let best = -1, bestPick = null;
+    const pick = [], used = new Set();
+    (function place(i, sum) {
+      if (sum + (5 - i) * top <= best) return;           // can't beat the best found so far
+      if (i === 5) { best = sum; bestPick = [...pick]; return; }
+      for (const c of cand) {
+        if (used.has(c)) continue;
+        used.add(c); pick.push(c);
+        place(i + 1, sum + effOvr(c, slots[i].pos));
+        pick.pop(); used.delete(c);
+      }
+    })(0, 0);
+    const ids = bestPick.map(c => c.id);
+    const same = ids.every((id, i) => id === data.squad[i]);
+    data.squad = ids;
+    save(); sel = null; confirmSell = null;
+    render(); refreshMenu();
+    setHint(same ? 'Your best team is already playing.' : `Best team picked: Team OVR ${before} → ${teamOvr()}.`);
+  }
+
+  // Reset club: asks once, then starts over with a new squad, 0 pts and no record
+  let resetTimer = null;
+  function resetClub() {
+    const b = $('resetClub');
+    if (!b.classList.contains('armed')) {
+      b.classList.add('armed');
+      b.textContent = 'Sure? Click to delete all';
+      clearTimeout(resetTimer);
+      resetTimer = setTimeout(() => { b.classList.remove('armed'); b.textContent = 'Reset club'; }, 4000);
+      return;
+    }
+    clearTimeout(resetTimer);
+    b.classList.remove('armed'); b.textContent = 'Reset club';
+    fresh(); save();
+    sel = null; confirmSell = null;
+    render(); refreshMenu();
+    setHint('Your club was reset. New squad, 0 pts, a clean record.');
+  }
+
   function open() { sel = null; confirmSell = null; setHint(defaultHint(), saveFailed); render(); }
 
   function refreshMenu() {
     const b = $('clubBtnSub');
-    if (b) b.textContent = `${data.pts} pts · Team OVR ${teamOvr()}${data.pts >= PACK_PRICE ? ' · Pack ready!' : ''}`;
+    if (b) b.textContent = `${fmt(pts())} pts · Team OVR ${teamOvr()}${pts() >= PACK_PRICE ? ' · Pack ready!' : ''}`;
   }
 
   // ---------- Pack opening ----------
@@ -334,8 +401,8 @@ window.Club = (() => {
   const packOpen = () => !$('packScene').classList.contains('hidden');
 
   function buyPack() {
-    if (data.pts < PACK_PRICE) return;
-    data.pts -= PACK_PRICE;
+    if (pts() < PACK_PRICE) return;
+    addPts(-PACK_PRICE);
     packCards = Array.from({ length: PACK_SIZE }, () => makeCard(rollOvr())).sort((a, b) => b.ovr - a.ovr);
     // The cards are yours as soon as you pay, even if the tab closes during the cut-scene
     data.cards.push(...packCards);
@@ -434,9 +501,16 @@ window.Club = (() => {
     $('packSkip').addEventListener('click', showPackDone);
     $('packAdd').addEventListener('click', closePack);
     $('clubName').addEventListener('input', e => {
-      data.name = e.target.value.replace(/\s+/g, ' ').slice(0, 18) || 'My Club';
+      const before = cheatOn();
+      setName(e.target.value.replace(/\s+/g, ' ').slice(0, 18) || 'My Club');
       save(); refreshMenu();
+      if (before !== cheatOn()) {
+        render();
+        setHint(cheatOn() ? 'Open sesame! You have 1,000,000 pts to spend.' : 'Back to your real points.');
+      }
     });
+    $('equipBest').addEventListener('click', equipBest);
+    $('resetClub').addEventListener('click', resetClub);
     $('clubName').addEventListener('blur', e => { e.target.value = data.name; });
     refreshMenu();
     packOnClose = () => $('buyPack').focus({ preventScroll: true });
