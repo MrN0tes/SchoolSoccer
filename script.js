@@ -724,20 +724,34 @@
     const conns = [...guests.map(g => g.conn), hostConn].filter(Boolean);
     const p = peer;
     guests = []; hostConn = null; peer = null; room = null;   // cleared first, so close events are ignored
+    setHostBusy(null);
     for (const c of conns) { sendTo(c, { t: 'bye' }); try { c.close(); } catch (e) { /* closed */ } }
     try { if (p) p.destroy(); } catch (e) { /* already gone */ }
     $hostBox.classList.add('hidden');
   }
 
   // ----- Hosting -----
+  // Host buttons say "Creating…" while connecting, so a click always shows something happening
+  const hostBtns = [document.getElementById('hostBtn'), document.getElementById('host2Btn')];
+  for (const b of hostBtns) b.dataset.label = b.textContent;
+  function setHostBusy(btn) {
+    for (const b of hostBtns) { b.disabled = !!btn; b.textContent = b === btn ? 'Creating…' : b.dataset.label; }
+  }
+
   function hostGame(size) {
     if (!peerReady()) return;
     leaveOnline();
     const code = makeCode();
     const p = peer = new Peer(ID_PREFIX + code, PEER_OPTS);
+    setHostBusy(hostBtns[size === 4 ? 1 : 0]);
     netMsg('Creating a game…');
+    joinTimer = setTimeout(() => {
+      if (p === peer && !room) { netMsg("Couldn't reach the PeerJS server. Check your internet connection and try again.", true); leaveOnline(); }
+    }, 15000);
     p.on('open', () => {
       if (p !== peer) return;
+      clearTimeout(joinTimer);
+      setHostBusy(null);
       room = { role: 'host', size, code };
       mySid = 0; nextSid = 1;
       people = [{ sid: 0, team: 'home', p: null, inp: newInput(), seq: 0 }];
@@ -1326,7 +1340,10 @@
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       const w = ctx.measureText(toast.text).width + 36;
       ctx.fillStyle = 'rgba(8,16,12,0.82)';
-      ctx.beginPath(); ctx.roundRect(F.cx - w / 2, F.y + 14, w, 40, 10); ctx.fill();
+      ctx.beginPath();
+      if (ctx.roundRect) ctx.roundRect(F.cx - w / 2, F.y + 14, w, 40, 10);   // older browsers lack roundRect
+      else ctx.rect(F.cx - w / 2, F.y + 14, w, 40);
+      ctx.fill();
       ctx.fillStyle = '#fff'; ctx.fillText(toast.text, F.cx, F.y + 34);
       ctx.restore();
     }
