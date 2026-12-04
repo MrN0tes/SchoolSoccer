@@ -14,7 +14,6 @@ A top-down five-a-side soccer game that runs in the browser. Play the computer, 
 | E | Pass (to the teammate you're facing, keeper included) |
 | Q | Switch to the teammate nearest the ball (keeper included) |
 | P / Esc | Pause (not in online games) |
-| M | Mute |
 
 On phones and tablets an on-screen joystick and buttons appear instead.
 

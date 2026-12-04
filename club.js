@@ -170,10 +170,6 @@ window.Club = (() => {
     return { gain, total: data.pts, canBuy: data.pts >= PACK_PRICE, saved: !saveFailed };
   }
 
-  // ---------- Sound (the game passes its own sound maker in) ----------
-  let snd = () => {};
-  function setSound(fn) { snd = fn; }
-
   // ---------- Card drawing ----------
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
 
@@ -361,9 +357,9 @@ window.Club = (() => {
     $('packSkip').focus({ preventScroll: true });
 
     // 1. The pack shakes
-    later(250, () => { $('packBox').classList.add('shake'); snd('riser'); });
+    later(250, () => { $('packBox').classList.add('shake'); });
     // 2. It bursts: light floods in, coloured by the best card's rarity
-    later(1300, () => { $('packBox').classList.add('gone'); scene.classList.add('lit'); snd('boom', big ? 1 : 0.5); });
+    later(1300, () => { $('packBox').classList.add('gone'); scene.classList.add('lit'); });
     // 3. Clues, one at a time: position, then rating
     later(2300, () => clue('Position', best.pos));
     later(3500, () => clue('Rating', best.ovr, true));
@@ -374,7 +370,6 @@ window.Club = (() => {
       c.classList.add('flipin');
       $('packReveal').replaceChildren(c);
       scene.classList.add('revealed');
-      snd('cheer', r === 'hero' ? 1 : r === 'gold' ? 0.8 : 0.45);
       if (big) confetti();
     });
     // 5. Everything in the pack
@@ -386,7 +381,6 @@ window.Club = (() => {
     const v = el('b', '', count ? '0' : String(value));
     box.append(el('span', '', label), v);
     $('packClue').replaceChildren(box);
-    snd('tick');
     if (count) {
       const t0 = performance.now();
       const run = now => {
@@ -455,5 +449,5 @@ window.Club = (() => {
     return false;
   }
 
-  return { init, open, render, lineup, reward, teamOvr, setSound, escape, isOpen, packOpen, PACK_PRICE, name: () => data.name };
+  return { init, open, render, lineup, reward, teamOvr, escape, isOpen, packOpen, PACK_PRICE, name: () => data.name };
 })();

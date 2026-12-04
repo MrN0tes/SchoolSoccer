@@ -117,14 +117,12 @@
   function press(code) {
     if (keys[code]) return;
     keys[code] = true;
-    unlockAudio();
     if (state === 'intro' && !isDemo() && (code === 'Space' || code === 'Enter')) { requestSkip(); return; }
     if (code === 'Space') { charging = true; charge = 0; }
     else if (code === 'KeyE' || code === 'KeyX') localEv.pass = true;
     else if (code === 'KeyQ' || code === 'KeyC') localEv.switch = true;
     else if (code === 'Escape' && Club.escape(closeClub)) return;
     else if (code === 'KeyP' || code === 'Escape') togglePause();
-    else if (code === 'KeyM') muted = !muted;
     else if (code === 'Enter' && isDemo() && !menuPanel.classList.contains('hidden')) startMatch('single');
   }
   function release(code) {
@@ -169,7 +167,7 @@
     touchVec.x = dx / max; touchVec.y = dy / max;
     if (Math.hypot(touchVec.x, touchVec.y) < 0.15) touchVec.x = touchVec.y = 0;
   }
-  stick.addEventListener('pointerdown', e => { stickId = e.pointerId; stick.setPointerCapture(e.pointerId); unlockAudio(); moveStick(e); });
+  stick.addEventListener('pointerdown', e => { stickId = e.pointerId; stick.setPointerCapture(e.pointerId); moveStick(e); });
   stick.addEventListener('pointermove', e => { if (e.pointerId === stickId) moveStick(e); });
   const endStick = e => { if (e.pointerId === stickId) { stickId = null; touchVec.x = touchVec.y = 0; knob.style.transform = ''; } };
   stick.addEventListener('pointerup', endStick);
@@ -181,69 +179,11 @@
     b.addEventListener('pointerup', up);
     b.addEventListener('pointercancel', up);
   }
-  canvas.addEventListener('pointerdown', () => { unlockAudio(); if (state === 'intro' && !isDemo()) requestSkip(); });
+  canvas.addEventListener('pointerdown', () => { if (state === 'intro' && !isDemo()) requestSkip(); });
   bindHold('tShoot', 'Space');
   bindHold('tPass', 'KeyE');
   bindHold('tSwitch', 'KeyQ');
   bindHold('tSprint', 'ShiftLeft');
-
-  // ---------- Audio ----------
-  let actx = null, muted = false;
-  function unlockAudio() {
-    if (actx) { if (actx.state === 'suspended') actx.resume().catch(() => {}); return; }
-    try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { actx = null; }
-  }
-  function tone(freq, dur, type = 'sine', vol = 0.15, endFreq = null, delay = 0) {
-    if (!actx || muted) return;
-    const t = actx.currentTime + delay;
-    const o = actx.createOscillator(), g = actx.createGain();
-    o.type = type;
-    o.frequency.setValueAtTime(freq, t);
-    if (endFreq) o.frequency.exponentialRampToValueAtTime(endFreq, t + dur);
-    g.gain.setValueAtTime(vol, t);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g).connect(actx.destination);
-    o.start(t); o.stop(t + dur + 0.02);
-  }
-  function playSfx(name, a = 1, b = 0.25) {
-    if (name === 'kick') tone(160, 0.09, 'triangle', clamp(0.08 + a * 0.012, 0.08, 0.3), 55);
-    else if (name === 'post') tone(900, 0.15, 'square', 0.06, 600);
-    else if (name === 'whistle') { for (let i = 0; i < a; i++) tone(2750, b, 'square', 0.035, 2600, i * (b + 0.12)); }
-    else if (name === 'crowd') crowd(a, b);
-    else if (name === 'fanfare') {
-      [[392, 0], [523, 0.18], [659, 0.36], [784, 0.54], [659, 0.9], [784, 1.08]].forEach(([f, d], i) =>
-        tone(f, i === 5 ? 0.7 : 0.22, 'triangle', 0.1, null, d));
-    }
-    else if (name === 'goal') {
-      playSfx('whistle', 1, 0.4);
-      [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.25, 'triangle', 0.12, null, 0.45 + i * 0.1));
-    }
-  }
-  // Crowd noise: filtered white noise that swells and fades. a = seconds, b = loudness.
-  let noiseBuf = null;
-  function crowd(dur = 2, vol = 0.25) {
-    if (!actx || muted) return;
-    if (!noiseBuf) {
-      noiseBuf = actx.createBuffer(1, actx.sampleRate * 2, actx.sampleRate);
-      const d = noiseBuf.getChannelData(0);
-      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
-    }
-    const t = actx.currentTime;
-    const src = actx.createBufferSource(), f = actx.createBiquadFilter(), g = actx.createGain();
-    src.buffer = noiseBuf; src.loop = true;
-    f.type = 'bandpass'; f.frequency.value = 900; f.Q.value = 0.6;
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(vol, t + Math.min(0.6, dur * 0.3));
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    src.connect(f).connect(g).connect(actx.destination);
-    src.start(t); src.stop(t + dur + 0.05);
-  }
-  let pendingSfx = [];
-  // Plays a sound here and, when hosting, on your friend's screen too
-  function sfx(name, a, b) {
-    playSfx(name, a, b);
-    if (mode === 'host') pendingSfx.push([name, a, b]);
-  }
 
   // ---------- Match flow ----------
   const takerOf = kickTeam => players.find(p => p.team === kickTeam && p.role === 'fwd');
@@ -272,7 +212,6 @@
   }
 
   function startMatch(newMode) {
-    unlockAudio();
     mode = newMode; paused = false;
     if (newMode === 'single') { people = [{ sid: 0, team: 'home', p: null, inp: newInput(), seq: 0 }]; mySid = 0; }
     // Your club (formation, players, stats) only plays against the computer
@@ -331,17 +270,11 @@
     }
     const r = refPos(0);
     ball.x = r.x + 10; ball.y = r.y; ball.vx = ball.vy = 0; trail = [];
-    sfx('crowd', 4.5, 0.18);
   }
 
   function introStep(dt) {
-    const before = introT();
     stateTimer -= dt;
     const t = introT();
-    const passed = at => before < at && t >= at;
-    if (passed(INTRO.lineup)) { sfx('fanfare'); sfx('crowd', 3.4, 0.22); }
-    if (passed(INTRO.flip)) sfx('kick', 1);
-    if (passed(INTRO.result)) sfx('crowd', 1.6, 0.2);
     if (stateTimer <= 0) return endIntro();
 
     for (const p of players) {
@@ -366,7 +299,6 @@
   function endIntro() {
     resetPositions(kickoffTeam);
     state = 'kickoff'; stateTimer = 1.2;
-    sfx('whistle', 1, 0.25);
     updateHUD(true);
   }
 
@@ -394,7 +326,6 @@
     state = 'over';
     charging = false;
     if (mode === 'single') lastReward = Club.reward(score.home, score.away);
-    sfx('whistle', 3, 0.3);
     showResult();
   }
 
@@ -418,7 +349,7 @@
   function onGoal(team) {
     state = 'goal'; stateTimer = 2.4; goalTeam = team;
     kickoffTeam = team === 'home' ? 'away' : 'home';
-    if (!isDemo()) { score[team]++; updateHUD(true); sfx('goal'); }
+    if (!isDemo()) { score[team]++; updateHUD(true); }
     charging = false;
   }
 
@@ -442,7 +373,6 @@
     ball.ignore = p; ball.ignoreT = 8;
     p.face = ang;
     p.cd = 18;
-    sfx('kick', r1(power));
   }
 
   function passTo(p, t) {
@@ -707,7 +637,7 @@
     }
   }
 
-  function walls(silent) {
+  function walls() {
     if (ball.y - BR < F.y) { ball.y = F.y + BR; ball.vy = Math.abs(ball.vy) * 0.7; }
     if (ball.y + BR > F.b) { ball.y = F.b - BR; ball.vy = -Math.abs(ball.vy) * 0.7; }
     sideWall(F.x, 1);
@@ -720,7 +650,6 @@
         ball.x = px + nx * m; ball.y = py + ny * m;
         const vn = ball.vx * nx + ball.vy * ny;
         if (vn < 0) {
-          if (vn < -4 && !silent) sfx('post');
           ball.vx -= 1.75 * vn * nx; ball.vy -= 1.75 * vn * ny;
         }
       }
@@ -1127,7 +1056,6 @@
     setupTeams(null);
     showPanel(null);
     setTeamNames();
-    unlockAudio();
   }
 
   function snapshot() {
@@ -1140,14 +1068,13 @@
       // each person: [sid, team, player they control, last input of theirs the host has used]
       h: people.map(h => [h.sid, h.team === 'away' ? 1 : 0, players.indexOf(h.p), h.seq || 0])
     };
-    if (pendingSfx.length) { m.ev = pendingSfx; pendingSfx = []; }
     return m;
   }
 
   function hostTick() {
     sendTick++;
     const every = state === 'over' ? 20 : 2;       // ~30 snapshots a second while playing
-    if (sendTick % every === 0 || pendingSfx.length) broadcast(snapshot());
+    if (sendTick % every === 0) broadcast(snapshot());
   }
 
   // Guest: move your own player straight away from your keys, instead of waiting for the host
@@ -1203,7 +1130,6 @@
     if (Math.hypot(bx, by) > 60) bx = by = 0;
     ball.ox = bx; ball.oy = by;
 
-    if (Array.isArray(m.ev)) for (const e of m.ev) if (Array.isArray(e)) playSfx(String(e[0]), e[1], e[2]);
     if (state === 'over' && prev !== 'over') showResult();
     if (state !== 'over' && prev === 'over') showPanel(null);
     if (state === 'kickoff' && prev !== 'kickoff') { trail = []; charging = false; charge = 0; }
@@ -1242,7 +1168,7 @@
       else { ball.x += ball.vx; ball.y += ball.vy; }
       ball.vx *= FRICTION; ball.vy *= FRICTION;
       ball.spin += Math.hypot(ball.vx, ball.vy) / BR;
-      walls(true);
+      walls();
       updateTrail();
     }
     for (const p of players) { p.ox = (p.ox || 0) * 0.8; p.oy = (p.oy || 0) * 0.8; }
@@ -1328,14 +1254,7 @@
   });
   function closeClub() { showPanel('menu'); document.getElementById('clubBtn').focus({ preventScroll: true }); }
   Club.init(closeClub);
-  Club.setSound((name, a = 1) => {
-    unlockAudio();
-    if (name === 'riser') tone(180, 1, 'sawtooth', 0.04, 900);
-    else if (name === 'boom') { tone(110, 0.7, 'sine', 0.3, 35); crowd(1.2, 0.08 + 0.12 * a); }
-    else if (name === 'tick') tone(1300, 0.07, 'square', 0.04, 900);
-    else if (name === 'cheer') { crowd(2.6, 0.1 + 0.2 * a); if (a >= 0.8) playSfx('fanfare'); }
-  });
-  document.getElementById('clubBtn').addEventListener('click', () => { unlockAudio(); Club.open(); showPanel('club'); });
+  document.getElementById('clubBtn').addEventListener('click', () => { Club.open(); showPanel('club'); });
   document.getElementById('resumeBtn').addEventListener('click', togglePause);
   document.getElementById('quitBtn').addEventListener('click', enterMenu);
   document.getElementById('menuBtn').addEventListener('click', () => { leaveOnline(); enterMenu(); netMsg(''); });

@@ -97,7 +97,7 @@ body {
 }
 .panel h1, .panel h2 { margin: 0 0 6px; font: 700 52px/1.05 "Teko", sans-serif; letter-spacing: 0.02em; text-wrap: balance; }
 .panel h2 { font-size: 46px; }
-.lead { margin: 0 0 18px; color: var(--muted); }
+#menuPanel h1 { margin-bottom: 16px; }
 .final { margin: 0 0 18px; font: 700 40px/1 "Teko", sans-serif; color: var(--led); }
 
 button {
@@ -201,12 +201,10 @@ kbd {
   .controls { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 12px; }
 }
 
-#help { margin: 0; text-align: center; font-size: 14px; color: var(--muted); }
 
 /* Touch controls (phones/tablets only) */
 #touch { display: none; }
 @media (pointer: coarse) {
-  #help { display: none; }
   #game { width: min(1100px, calc(100vw - 16px), calc((100vh - 200px) * 1.5714)); }
   #touch {
     display: flex;

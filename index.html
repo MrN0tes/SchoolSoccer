@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Teko:wght@500;600;700&family=Barlow:wght@400;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
   <main id="game">
@@ -32,7 +32,6 @@
       <div id="overlay">
         <section class="panel" id="menuPanel">
           <h1>School Soccer</h1>
-          <p class="lead">Five-a-side, three minutes. Play the computer, or friends online in 1v1 or 2v2.</p>
           <div class="diff" role="group" aria-label="Difficulty">
             <button type="button" data-diff="easy">Easy</button>
             <button type="button" data-diff="normal" class="active">Normal</button>
@@ -64,7 +63,7 @@
             <li><kbd>Space</kbd> Hold to charge, release to shoot</li>
             <li><kbd>E</kbd> Pass</li>
             <li><kbd>Q</kbd> Switch player</li>
-            <li><kbd>P</kbd> Pause &middot; <kbd>M</kbd> Mute</li>
+            <li><kbd>P</kbd> Pause</li>
           </ul>
         </section>
 
@@ -145,8 +144,6 @@
       </div>
     </div>
 
-    <p id="help">Space: shoot &middot; E: pass &middot; Q: switch &middot; Shift: sprint &middot; P: pause</p>
-
     <div id="touch" aria-hidden="true">
       <div id="stick"><div id="knob"></div></div>
       <div class="tbtns">
@@ -159,7 +156,7 @@
   </main>
   <script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
   <!-- Bump ?v= whenever style.css, club.js or script.js change, so browsers fetch the new files -->
-  <script src="club.js?v=5"></script>
-  <script src="script.js?v=5"></script>
+  <script src="club.js?v=6"></script>
+  <script src="script.js?v=6"></script>
 </body>
 </html>
