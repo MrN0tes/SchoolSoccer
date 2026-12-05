@@ -17,15 +17,19 @@ service cloud.firestore {
         && request.resource.data.sellerName is string && request.resource.data.sellerName.size() <= 18
         && request.resource.data.created is int;
 
-      // Buying (open -> sold) and the seller collecting the points (sold -> paid).
-      // The player and price can't change.
+      // Buying (open -> sold), the seller collecting the points (sold -> paid), and the seller
+      // renaming their club while the player is still for sale. The player and price can't change.
       allow update: if request.resource.data.card == resource.data.card
         && request.resource.data.price == resource.data.price
         && request.resource.data.seller == resource.data.seller
         && ((resource.data.status == 'open' && request.resource.data.status == 'sold'
               && request.resource.data.buyer is string)
           || (resource.data.status == 'sold' && request.resource.data.status == 'paid'
-              && request.resource.data.buyer == resource.data.buyer));
+              && request.resource.data.buyer == resource.data.buyer)
+          || (resource.data.status == 'open' && request.resource.data.status == 'open'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sellerName'])
+              && request.resource.data.sellerName is string
+              && request.resource.data.sellerName.size() <= 18));
 
       // Taking an unsold player off the Market
       allow delete: if resource.data.status == 'open';

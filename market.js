@@ -163,6 +163,17 @@ window.Market = (() => {
     }
   }
 
+  // Renaming your club: your players for sale show the new name too
+  function rename(id) {
+    if (db) listings().doc(id).update({ sellerName: D().name }).catch(() => {});   // already sold: nothing to change
+  }
+  let renameTimer = null;
+  function renamed() {
+    clearTimeout(renameTimer);
+    // Wait until you stop typing, then update each listing once
+    renameTimer = setTimeout(() => { for (const e of D().listed) if (!busy.has(e.id)) rename(e.id); }, 1200);
+  }
+
   // Someone bought one of yours: the points are yours now
   function collect(id) {
     const d = D();
@@ -244,6 +255,7 @@ window.Market = (() => {
             C().give(entry.card); C().save(); C().changed(); render();
           }
         } else if (snap.data().status === 'sold' || snap.data().status === 'paid') collect(entry.id);
+        else if (snap.data().sellerName !== D().name) rename(entry.id);   // renamed while away
       } catch (e) { /* try again next time */ }
     }
   }
@@ -348,5 +360,5 @@ window.Market = (() => {
     return false;
   }
 
-  return { init, open, close, render, escape, isOpen, sell, withdraw, price, MAX_LISTED };
+  return { init, open, close, render, escape, isOpen, sell, withdraw, renamed, price, MAX_LISTED };
 })();

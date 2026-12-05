@@ -511,6 +511,7 @@ window.Club = (() => {
       const before = cheatOn();
       setName(e.target.value.replace(/\s+/g, ' ').slice(0, 18) || 'My Club');
       save(); refreshMenu();
+      Market.renamed();
       if (before !== cheatOn()) render();   // the points shown change
     });
     $('equipBest').addEventListener('click', equipBest);
