@@ -1228,6 +1228,8 @@
     return team === localTeam ? 'You' : 'Friend';
   }
   function setTeamNames() {
+    // No scoreboard on the menus: it only shows during a real match
+    document.getElementById('hud').classList.toggle('hidden', isDemo());
     document.querySelector('.team.home .name').textContent = teamName('home');
     document.querySelector('.team.away .name').textContent = teamName('away');
     document.querySelector('.team.home .kit').style.background = kit('home').color;
