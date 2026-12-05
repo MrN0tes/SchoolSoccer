@@ -392,7 +392,7 @@ window.Club = (() => {
 
   function refreshMenu() {
     const b = $('clubBtnSub');
-    if (b) b.textContent = `${fmt(pts())} pts · Team OVR ${teamOvr()}${pts() >= PACK_PRICE ? ' · Pack ready!' : ''}`;
+    if (b) b.textContent = `${fmt(pts())} pts · Team OVR ${teamOvr()}`;
   }
 
   // ---------- Pack opening ----------
