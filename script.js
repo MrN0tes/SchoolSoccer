@@ -95,10 +95,15 @@
   for (const p of players) p.hair0 = p.hair;
 
   // Everyone back to the standard 2-2 with normal stats; with a club lineup, your team uses it instead
-  function setupTeams(club) {
+  // club: your My Club lineup for the home team. cpu: the computer's formation for the away team.
+  function setupTeams(club, cpu) {
     players.forEach(p => {
       const f = FORMATION[players.filter(q => q.team === p.team).indexOf(p)];
       p.role = f.role; p.ax = f.ax; p.ay = f.ay; p.hair = p.hair0; p.m = NEUTRAL;
+    });
+    if (cpu) players.filter(p => p.team === 'away').forEach((p, i) => {
+      const s = cpu.slots[i];
+      p.role = s.role; p.ax = s.ax; p.ay = s.ay;
     });
     if (!club) return;
     players.filter(p => p.team === 'home').forEach((p, i) => {
@@ -218,7 +223,8 @@
     mode = newMode; paused = false;
     if (newMode === 'single') { people = [{ sid: 0, team: 'home', p: null, inp: newInput(), seq: 0 }]; mySid = 0; }
     // Your club (formation, players, stats) only plays against the computer
-    setupTeams(newMode === 'single' ? Club.lineup() : null);
+    // Against the computer: your club, and a random formation for the computer every game
+    setupTeams(newMode === 'single' ? Club.lineup() : null, newMode === 'single' ? Club.randomFormation() : null);
     lastReward = null;
     localTeam = myPerson() ? myPerson().team : 'home';
     score = { home: 0, away: 0 };

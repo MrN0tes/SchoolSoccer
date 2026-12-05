@@ -35,6 +35,8 @@ Click **My Club** on the main menu to manage your team for matches against the c
 
 Your club is only used against the computer. Online 1v1 and 2v2 always use the standard teams.
 
+The computer picks one of the 8 formations at random every match, so each game is different.
+
 ## Market
 
 Selling a player in My Club puts them on the **Market**, where everyone playing School Soccer can buy them with their points. You don't get anything when you list a player: you get the points when someone buys them, straight away if your game is open, otherwise the next time you open it. The buyer gets the player in their club.

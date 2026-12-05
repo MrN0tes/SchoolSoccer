@@ -545,5 +545,11 @@ window.Club = (() => {
     changed() { if (isOpen()) render(); refreshMenu(); }
   };
 
-  return { init, open, render, lineup, reward, teamOvr, escape, isOpen, packOpen, PACK_PRICE, name: () => data.name, api };
+  // A formation picked at random for the computer, different every game
+  function randomFormation() {
+    const name = pick(FORMATION_NAMES);
+    return { name, slots: slotsOf(name).map(s => ({ role: s.pos.toLowerCase(), ax: s.ax, ay: s.ay })) };
+  }
+
+  return { init, open, render, lineup, reward, teamOvr, escape, isOpen, packOpen, randomFormation, PACK_PRICE, name: () => data.name, api };
 })();
