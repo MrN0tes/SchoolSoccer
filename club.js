@@ -242,7 +242,6 @@ window.Club = (() => {
   function render() {
     $('clubName').value = data.name;
     $('clubPts').textContent = fmt(pts());
-    $('clubRecord').textContent = `W${data.record.w} D${data.record.d} L${data.record.l}`;
     $('clubOvr').textContent = teamOvr();
     $('clubCount').textContent = `${data.cards.length}/${MAX_PLAYERS}`;
     $('clubCount').parentElement.classList.toggle('full', !hasRoom());
