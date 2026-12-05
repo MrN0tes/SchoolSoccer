@@ -117,7 +117,7 @@
   function press(code) {
     if (keys[code]) return;
     keys[code] = true;
-    if (state === 'intro' && !isDemo() && (code === 'Space' || code === 'Enter')) { requestSkip(); return; }
+    if (!isDemo() && (code === 'Space' || code === 'Enter') && (state === 'intro' || replaying())) { requestSkip(); return; }
     if (code === 'Space') { charging = true; charge = 0; }
     else if (code === 'KeyE' || code === 'KeyX') localEv.pass = true;
     else if (code === 'KeyQ' || code === 'KeyC') localEv.switch = true;
@@ -179,7 +179,7 @@
     b.addEventListener('pointerup', up);
     b.addEventListener('pointercancel', up);
   }
-  canvas.addEventListener('pointerdown', () => { if (state === 'intro' && !isDemo()) requestSkip(); });
+  canvas.addEventListener('pointerdown', () => { if (!isDemo() && (state === 'intro' || replaying())) requestSkip(); });
   bindHold('tShoot', 'Space');
   bindHold('tPass', 'KeyE');
   bindHold('tSwitch', 'KeyQ');
@@ -196,7 +196,7 @@
     return { x: toX(p.team, p.role === 'fwd' ? 0.38 : p.ax), y: F.y + p.ay * F.h };
   }
   function resetPositions(kickTeam) {
-    ball.x = F.cx; ball.y = F.cy; ball.vx = ball.vy = 0; ball.ignore = null; trail = [];
+    ball.x = F.cx; ball.y = F.cy; ball.vx = ball.vy = 0; ball.ignore = null; trail = []; tape = [];
     for (const p of players) {
       const s = kickoffSpot(p, kickTeam);
       p.x = s.x; p.y = s.y;
@@ -306,10 +306,13 @@
   }
 
   // Space, Enter or a tap skips the intro. A friend's skip goes to the host, who runs the match.
+  // Skip the intro, or a goal replay once it's playing
   function requestSkip() {
-    if (state !== 'intro') return;
+    const inReplay = state === 'goal' && !isDemo() && stateTimer <= REPLAY_TIME;
+    if (state !== 'intro' && !inReplay) return;
     if (mode === 'guest') send({ t: 'skip' });
-    else endIntro();
+    else if (state === 'intro') endIntro();
+    else stateTimer = 0;   // the next step goes on to the kick-off
   }
 
   function enterMenu() {
@@ -349,8 +352,89 @@
     showPanel('over');
   }
 
+  // ---------- Goal replays ----------
+  // The last few seconds of play are kept on a "tape". After the GOAL! celebration they play again in
+  // slow motion. Each player films their own screen, and the host's goal timer keeps everyone in step.
+  const CELEBRATE = 2.4;                          // seconds of GOAL! before the replay
+  const REPLAY_SPAN = 3.2;                        // seconds of play shown again
+  const REPLAY_SPEED = 0.5;                       // slow motion
+  const REPLAY_TIME = REPLAY_SPAN / REPLAY_SPEED; // seconds the replay is on screen
+  const AFTER_GOAL = 0.5;                         // keep filming a moment after the ball goes in
+  const TAPE_LEN = Math.round(REPLAY_SPAN * 60);
+  let tape = [];        // recent frames: { p: [[x, y, face, anim], ...], b: [x, y, spin] }
+  let replay = null;    // the frames being replayed for this goal
+  const goalLength = () => isDemo() ? CELEBRATE : CELEBRATE + REPLAY_TIME;
+  const replaying = () => state === 'goal' && !isDemo() && !!replay && stateTimer <= REPLAY_TIME;
+
+  // Called after every game step
+  function film() {
+    if (state !== 'goal') replay = null;
+    if (isDemo() || paused) return;
+    if (state === 'goal' && !replay && stateTimer <= REPLAY_TIME) replay = tape.length > 20 ? tape : null;
+    const filming = state === 'play' || (state === 'goal' && goalLength() - stateTimer < AFTER_GOAL);
+    if (!filming) return;
+    const g = mode === 'guest';   // a guest sees everything eased: film what's on screen
+    tape.push({
+      p: players.map(q => [q.x + (g ? q.ox || 0 : 0), q.y + (g ? q.oy || 0 : 0), q.face, q.anim]),
+      b: [ball.x + (g ? ball.ox || 0 : 0), ball.y + (g ? ball.oy || 0 : 0), ball.spin]
+    });
+    if (tape.length > TAPE_LEN) tape.shift();
+  }
+
+  // Put the replay's frame into the world for drawing; returns what to put back afterwards
+  function swapInReplay() {
+    const saved = { p: players.map(q => [q.x, q.y, q.face, q.anim]), b: [ball.x, ball.y, ball.spin], trail };
+    // Which moment of the tape: the clip ends at the tape's end, and a short tape starts on a pause
+    const at = (1 - stateTimer / REPLAY_TIME) * TAPE_LEN - (TAPE_LEN - replay.length);
+    const i = clamp(Math.floor(at), 0, replay.length - 1), j = Math.min(i + 1, replay.length - 1);
+    const k = clamp(at - i, 0, 1), A = replay[i], B = replay[j];
+    const mix = (a, b) => a + (b - a) * k;
+    players.forEach((q, n) => {
+      const a = A.p[n], b = B.p[n];
+      if (!a || !b) return;
+      q.x = mix(a[0], b[0]); q.y = mix(a[1], b[1]); q.face = a[2]; q.anim = mix(a[3], b[3]);
+    });
+    ball.x = mix(A.b[0], B.b[0]); ball.y = mix(A.b[1], B.b[1]); ball.spin = mix(A.b[2], B.b[2]);
+    // The ball's streak behind it when it's moving fast
+    trail = [];
+    for (let n = Math.max(1, i - 9); n <= i; n++) {
+      const f = replay[n], e = replay[n - 1];
+      if (Math.hypot(f.b[0] - e.b[0], f.b[1] - e.b[1]) > 7) trail.push({ x: f.b[0], y: f.b[1] });
+    }
+    return saved;
+  }
+
+  function putBack(saved) {
+    players.forEach((q, n) => { [q.x, q.y, q.face, q.anim] = saved.p[n]; });
+    [ball.x, ball.y, ball.spin] = saved.b;
+    trail = saved.trail;
+  }
+
+  function drawReplayOverlay(now) {
+    const t = REPLAY_TIME - stateTimer;
+    ctx.save();
+    // TV-style bars, a REPLAY badge with a blinking red dot, and how to skip
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, W, 34); ctx.fillRect(0, H - 34, W, 34);
+    ctx.textBaseline = 'middle';
+    if (Math.floor(now / 500) % 2 === 0) { ctx.fillStyle = '#e5484d'; ctx.beginPath(); ctx.arc(24, 17, 7, 0, TAU); ctx.fill(); }
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'left';
+    ctx.font = '700 30px Teko, Impact, sans-serif';
+    ctx.fillText('REPLAY', 40, 19);
+    const x = 40 + ctx.measureText('REPLAY').width + 18;
+    ctx.font = '600 24px Teko, Impact, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.fillText(`${teamName('home')} ${score.home}-${score.away} ${teamName('away')}`.toUpperCase(), x, 19);
+    ctx.font = '600 15px Barlow, system-ui, sans-serif';
+    ctx.textAlign = 'right'; ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.fillText('Space or tap to skip', W - 16, H - 17);
+    // A quick white flash as the replay starts
+    if (t < 0.25) { ctx.fillStyle = `rgba(255,255,255,${(1 - t / 0.25) * 0.7})`; ctx.fillRect(0, 0, W, H); }
+    ctx.restore();
+  }
+
   function onGoal(team) {
-    state = 'goal'; stateTimer = 2.4; goalTeam = team;
+    state = 'goal'; stateTimer = goalLength(); goalTeam = team;
     kickoffTeam = team === 'home' ? 'away' : 'home';
     if (!isDemo()) { score[team]++; updateHUD(true); }
     charging = false;
@@ -1540,8 +1624,10 @@
   }
 
   function render(now) {
-    const eased = mode === 'guest';
+    const showReplay = replaying();
+    const eased = mode === 'guest' && !showReplay;   // replay frames were filmed already eased
     if (eased) shiftDrawn(1);
+    const live = showReplay ? swapInReplay() : null;
     ctx.drawImage(pitch, 0, 0);
     const intro = state === 'intro' && !isDemo();
     if (intro) { drawTunnel(); drawFlashes(introT()); drawReferee(introT()); }
@@ -1550,15 +1636,16 @@
     drawGoal(F.x, 1);
     drawGoal(F.r, -1);
     const me = myPerson() && myPerson().p;
-    if (me && !isDemo() && !intro) drawLocalUI(me);
+    if (me && !isDemo() && !intro && !showReplay) drawLocalUI(me);
     if (intro) drawIntroOverlay(introT());
 
-    if (state === 'goal' && !isDemo() && goalTeam) {
+    if (showReplay) drawReplayOverlay(now);
+    else if (state === 'goal' && !isDemo() && goalTeam) {
       const big = room && room.size === 4, ours = goalTeam === localTeam;
       const who = !isOnline() ? `${kit(goalTeam).label} scores`
         : big ? (ours ? 'Your team scores' : 'Opponents score')
         : (ours ? 'You score' : 'Your friend scores');
-      banner('GOAL!', who, kit(goalTeam).color, 2.4 - stateTimer);
+      banner('GOAL!', who, kit(goalTeam).color, goalLength() - stateTimer);
     } else if (state === 'kickoff' && !isDemo()) {
       ctx.globalAlpha = clamp(stateTimer, 0, 1);
       banner('', isOnline() ? `Kick off · you're ${kit(localTeam).label}` : 'Kick off', '#fff', 1);
@@ -1577,6 +1664,7 @@
       ctx.fillStyle = '#fff'; ctx.fillText(toast.text, F.cx, F.y + 34);
       ctx.restore();
     }
+    if (live) putBack(live);
     if (eased) shiftDrawn(-1);
   }
 
@@ -1590,6 +1678,7 @@
     let n = 0;
     while (acc >= 1 / 60 && n++ < 20) {
       step();
+      film();
       if (mode === 'host') hostTick();
       acc -= 1 / 60;
     }

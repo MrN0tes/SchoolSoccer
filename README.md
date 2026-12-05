@@ -19,6 +19,8 @@ On phones and tablets an on-screen joystick and buttons appear instead.
 
 Every match opens with an intro like a real match: the teams walk out of the tunnel behind the referee, line up, the referee tosses a coin to decide who kicks off, and everyone runs to their positions. Press **Space** or tap the pitch to skip it.
 
+After every goal you get a slow-motion **replay** of the last few seconds before it, with a REPLAY bar like on TV. Press **Space** or tap the pitch to skip it. Online, anyone can skip it for everyone.
+
 ## My Club
 
 Click **My Club** on the main menu to manage your team for matches against the computer.
