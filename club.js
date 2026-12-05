@@ -301,6 +301,7 @@ window.Club = (() => {
         sell.type = 'button';
         sell.title = 'List this player on the Market';
         sell.addEventListener('click', () => {
+          if (data.listed.length >= Market.MAX_LISTED) { Market.sell(c.id); return; }   // explains the limit
           if (confirmSell !== c.id) { confirmSell = c.id; render(); return; }
           confirmSell = null;
           Market.sell(c.id);

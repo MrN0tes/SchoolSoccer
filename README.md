@@ -38,7 +38,7 @@ Your club is only used against the computer. Online 1v1 and 2v2 always use the s
 Selling a player in My Club puts them on the **Market**, where everyone playing School Soccer can buy them with their points. You don't get anything when you list a player: you get the points when someone buys them, straight away if your game is open, otherwise the next time you open it. The buyer gets the player in their club.
 
 - **Price:** fixed by OVR, about 7.5% more for every point: OVR 48 costs 25 pts, 65 costs 85, 74 costs 164, 75 costs 176, 85 costs 363 and 94 costs 696.
-- **Your players for sale:** listed players leave your club until they're sold. Click **Cancel** to take one back.
+- **Your players for sale:** up to 10 at a time, shown as (1/10). Listed players leave your club until they're sold. Click **Cancel** to take one back.
 - Filter by position and sort by rating, price or newest.
 
 ### Setting up the Market

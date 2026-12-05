@@ -7,6 +7,7 @@ window.Market = (() => {
   const SDK = 'https://www.gstatic.com/firebasejs/10.14.1/';
   const UID_KEY = 'schoolsoccer.uid';
   const LIMIT = 500;   // most listings shown at once
+  const MAX_LISTED = 10;   // most players one club can have for sale at once
 
   // Fixed price from the rating: every point of OVR costs about 7.5% more.
   // 48 → 25 pts, 65 → 85, 74 → 164, 75 → 176, 85 → 363, 94 → 696
@@ -94,6 +95,7 @@ window.Market = (() => {
     let d = D();
     const card = d.cards.find(c => c.id === cardId);
     if (!card || d.squad.includes(cardId)) return;
+    if (d.listed.length >= MAX_LISTED) { toast(`You already have ${MAX_LISTED} players for sale. Wait for one to sell, or cancel one.`); return; }
     const ref = listings().doc();
     const { id, ...plain } = card;
     const entry = { id: ref.id, card: plain, price: price(card.ovr), at: Date.now() };
@@ -298,7 +300,8 @@ window.Market = (() => {
 
     // Your listings
     const mine = d.listed;
-    $('mktMineCount').textContent = mine.length;
+    $('mktMineCount').textContent = `${mine.length}/${MAX_LISTED}`;
+    $('mktMineCount').parentElement.classList.toggle('full', mine.length >= MAX_LISTED);
     $('mktMine').replaceChildren(...(mine.length ? [...mine].sort((a, b) => b.at - a.at).map(e => {
       const b = el('button', 'sell', busy.has(e.id) ? 'Wait…' : 'Cancel');
       b.type = 'button';
@@ -345,5 +348,5 @@ window.Market = (() => {
     return false;
   }
 
-  return { init, open, close, render, escape, isOpen, sell, withdraw, price };
+  return { init, open, close, render, escape, isOpen, sell, withdraw, price, MAX_LISTED };
 })();
