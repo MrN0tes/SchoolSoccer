@@ -265,7 +265,7 @@ kbd {
 .clubstats { display: flex; gap: 14px; font-size: 14px; color: var(--muted); white-space: nowrap; }
 .clubstats b { font: 700 22px/1 "Teko", sans-serif; color: var(--led); }
 .clubbody { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 18px; }
-.formrow { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; margin: 4px 0 10px; }
+.formrow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin: 4px 0 10px; }
 .formrow button { padding: 0 4px; min-height: 38px; font-size: 15px; }
 .formrow button.active { background: var(--home); border-color: transparent; }
 
@@ -336,10 +336,10 @@ kbd {
 .cstats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; justify-self: stretch; margin-top: 4px; font-size: 10px; font-weight: 600; opacity: 0.85; }
 .cstats span { display: grid; }
 .cstats b { font: 700 16px/1 "Teko", sans-serif; }
-.card.mini { width: 74px; padding: 5px 5px 7px; }
-.card.mini .covr { font-size: 24px; }
+.card.mini { width: 66px; padding: 4px 5px 6px; }
+.card.mini .covr { font-size: 22px; }
 .card.mini .cpos { font-size: 11px; }
-.card.mini .cface { width: 30px; height: 30px; margin: 0 0 4px; }
+.card.mini .cface { width: 24px; height: 24px; margin: 0 0 3px; }
 .card.mini .cname { font-size: 12px; }
 .card.oop .covr { color: #c0261c; }
 .card.r-hero.oop .covr { color: #ffb3ad; }

@@ -16,9 +16,15 @@ window.Club = (() => {
     '1-2-1': [['GK', 0.03, 0.5], ['DEF', 0.17, 0.50], ['MID', 0.29, 0.24], ['MID', 0.29, 0.76], ['FWD', 0.42, 0.50]],
     '2-1-1': [['GK', 0.03, 0.5], ['DEF', 0.18, 0.30], ['DEF', 0.18, 0.70], ['MID', 0.30, 0.50], ['FWD', 0.42, 0.50]],
     '1-1-2': [['GK', 0.03, 0.5], ['DEF', 0.17, 0.50], ['MID', 0.29, 0.50], ['FWD', 0.40, 0.30], ['FWD', 0.40, 0.70]],
-    '3-1':   [['GK', 0.03, 0.5], ['DEF', 0.18, 0.22], ['DEF', 0.15, 0.50], ['DEF', 0.18, 0.78], ['FWD', 0.42, 0.50]]
+    '3-1':   [['GK', 0.03, 0.5], ['DEF', 0.20, 0.17], ['DEF', 0.13, 0.50], ['DEF', 0.20, 0.83], ['FWD', 0.42, 0.50]],
+    '1-3':   [['GK', 0.03, 0.5], ['DEF', 0.17, 0.50], ['FWD', 0.38, 0.15], ['FWD', 0.43, 0.50], ['FWD', 0.38, 0.85]],
+    // A staggered line, one behind the other: defender, midfielder, midfielder, forward
+    '1-1-1-1': [['GK', 0.03, 0.5], ['DEF', 0.12, 0.50], ['MID', 0.22, 0.25], ['MID', 0.31, 0.75], ['FWD', 0.42, 0.50]],
+    // Four defenders in a zig-zag, so they cover each other's gaps
+    '4':     [['GK', 0.03, 0.5], ['DEF', 0.13, 0.15], ['DEF', 0.24, 0.38], ['DEF', 0.13, 0.62], ['DEF', 0.24, 0.85]]
   };
-  const FORMATION_NAMES = Object.keys(FORMATIONS);
+  // Listed in this order (Object.keys would put '4' first, because it looks like a number)
+  const FORMATION_NAMES = ['2-2', '1-2-1', '2-1-1', '1-1-2', '3-1', '1-3', '1-1-1-1', '4'];
 
   // ---------- Cards ----------
   const RARITY = {
@@ -267,7 +273,7 @@ window.Club = (() => {
       const b = el('button', 'slot');
       b.type = 'button';
       b.style.left = `${12 + (s.ax / 0.45) * 74}%`;
-      b.style.top = `${10 + s.ay * 80}%`;
+      b.style.top = `${8 + s.ay * 84}%`;
       b.append(el('span', 'slotpos', s.pos), cardEl(c, 'mini', s.pos));
       if (sel && sel.slot === i) b.classList.add('sel');
       b.addEventListener('click', () => clickSlot(i));

@@ -24,7 +24,7 @@ Every match opens with an intro like a real match: the teams walk out of the tun
 Click **My Club** on the main menu to manage your team for matches against the computer.
 
 - **Players and OVR:** every player is a card with an overall rating (OVR) and four stats: PAC (speed), SHO (shot power), PAS (passing accuracy) and DEF (strength and stamina). Keepers have DIV, REF, POS and KIC instead. Better stats really change how your players play.
-- **Formation:** pick 2-2, 1-2-1, 2-1-1, 1-1-2 or 3-1. Click a player on the pitch, then another player or a card from your list, to swap them. Players out of position (red rating and a "!") play worse.
+- **Formation:** pick 2-2, 1-2-1, 2-1-1, 1-1-2, 3-1, 1-3, 1-1-1-1 (defender, two midfielders, forward in a staggered line) or 4 (four defenders). Click a player on the pitch, then another player or a card from your list, to swap them. Players out of position (red rating and a "!") play worse.
 - **Equip best:** puts your highest-rated team for the chosen formation on the pitch in one click.
 - **Reset club:** starts over with a new squad, 0 points and a clean record (click twice to confirm).
 - **Points:** finish a match against the computer to earn points: **250** for a win, **150** for a draw, **100** for a loss. Quitting a match early earns nothing.

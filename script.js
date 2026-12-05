@@ -186,7 +186,10 @@
   bindHold('tSprint', 'ShiftLeft');
 
   // ---------- Match flow ----------
-  const takerOf = kickTeam => players.find(p => p.team === kickTeam && p.role === 'fwd');
+  // Who takes the kick-off: a forward, or with none (e.g. four defenders) a midfielder, then the furthest-up defender
+  const RANK = { fwd: 0, mid: 1, def: 2 };
+  const takerOf = kickTeam => players.filter(p => p.team === kickTeam && p.role !== 'gk')
+    .sort((a, b) => RANK[a.role] - RANK[b.role] || b.ax - a.ax)[0];
   // Where a player stands for a kick-off
   function kickoffSpot(p, kickTeam) {
     if (p === takerOf(kickTeam)) return { x: F.cx - TEAMS[kickTeam].dir * (PR + BR + 2), y: F.cy };
