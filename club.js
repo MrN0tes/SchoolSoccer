@@ -18,10 +18,10 @@ window.Club = (() => {
     '1-1-2': [['GK', 0.03, 0.5], ['DEF', 0.17, 0.50], ['MID', 0.29, 0.50], ['FWD', 0.40, 0.30], ['FWD', 0.40, 0.70]],
     '3-1':   [['GK', 0.03, 0.5], ['DEF', 0.20, 0.17], ['DEF', 0.13, 0.50], ['DEF', 0.20, 0.83], ['FWD', 0.42, 0.50]],
     '1-3':   [['GK', 0.03, 0.5], ['DEF', 0.17, 0.50], ['FWD', 0.38, 0.15], ['FWD', 0.43, 0.50], ['FWD', 0.38, 0.85]],
-    // A staggered line, one behind the other: defender, midfielder, midfielder, forward
-    '1-1-1-1': [['GK', 0.03, 0.5], ['DEF', 0.12, 0.50], ['MID', 0.22, 0.25], ['MID', 0.31, 0.75], ['FWD', 0.42, 0.50]],
-    // Four defenders in a zig-zag, so they cover each other's gaps
-    '4':     [['GK', 0.03, 0.5], ['DEF', 0.13, 0.15], ['DEF', 0.24, 0.38], ['DEF', 0.13, 0.62], ['DEF', 0.24, 0.85]]
+    // One straight line from your goal to the attack: defender, midfielder, midfielder, forward
+    '1-1-1-1': [['GK', 0.03, 0.5], ['DEF', 0.12, 0.50], ['MID', 0.21, 0.50], ['MID', 0.31, 0.50], ['FWD', 0.42, 0.50]],
+    // A flat back four straight across the pitch
+    '4':     [['GK', 0.03, 0.5], ['DEF', 0.18, 0.10], ['DEF', 0.18, 0.37], ['DEF', 0.18, 0.63], ['DEF', 0.18, 0.90]]
   };
   // Listed in this order (Object.keys would put '4' first, because it looks like a number)
   const FORMATION_NAMES = ['2-2', '1-2-1', '2-1-1', '1-1-2', '3-1', '1-3', '1-1-1-1', '4'];
@@ -256,7 +256,8 @@ window.Club = (() => {
       : pts() < PACK_PRICE ? `Need ${PACK_PRICE - pts()} more pts` : `Open pack · ${PACK_PRICE} pts`;
 
     // Formation buttons
-    const fr = $('formRow');
+    // One scrolling row; keep where it was scrolled to when the screen redraws
+    const fr = $('formRow'), scrolled = fr.scrollLeft;
     fr.replaceChildren(...FORMATION_NAMES.map(f => {
       const b = el('button', f === data.formation ? 'active' : '', f);
       b.type = 'button';
@@ -264,6 +265,7 @@ window.Club = (() => {
       b.addEventListener('click', () => { data.formation = f; save(); sel = null; render(); });
       return b;
     }));
+    fr.scrollLeft = scrolled;
 
     // Players on the mini pitch
     const pitch = $('miniPitch');
@@ -398,7 +400,12 @@ window.Club = (() => {
     setHint('Your club was reset. New squad, 0 pts, a clean record.');
   }
 
-  function open() { sel = null; confirmSell = null; setHint(defaultHint(), saveFailed); render(); }
+  function open() {
+    sel = null; confirmSell = null; setHint(defaultHint(), saveFailed); render();
+    // Scroll the formation row so the one you're using is in view
+    const fr = $('formRow'), act = fr.querySelector('.active');
+    if (act) fr.scrollLeft = act.offsetLeft - (fr.clientWidth - act.offsetWidth) / 2;
+  }
 
   function refreshMenu() {
     const b = $('clubBtnSub');
@@ -520,6 +527,12 @@ window.Club = (() => {
       }
     });
     $('equipBest').addEventListener('click', equipBest);
+    // A mouse wheel scrolls the formation row sideways
+    $('formRow').addEventListener('wheel', e => {
+      const fr = e.currentTarget;
+      if (fr.scrollWidth <= fr.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      fr.scrollLeft += e.deltaY; e.preventDefault();
+    }, { passive: false });
     $('resetClub').addEventListener('click', resetClub);
     $('clubName').addEventListener('blur', e => { e.target.value = data.name; });
     refreshMenu();
