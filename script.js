@@ -774,6 +774,7 @@
 
   const $net = document.getElementById('netStatus');
   const $hostBox = document.getElementById('hostBox');
+  const $joinRow = document.querySelector('.join');   // hidden while you host: hosts don't type a code
   const $hostCode = document.getElementById('hostCode');
   const $codeInput = document.getElementById('codeInput');
 
@@ -814,6 +815,7 @@
     for (const c of conns) { sendTo(c, { t: 'bye' }); try { c.close(); } catch (e) { /* closed */ } }
     try { if (p) p.destroy(); } catch (e) { /* already gone */ }
     $hostBox.classList.add('hidden');
+    $joinRow.classList.remove('hidden');
   }
 
   // ----- Hosting -----
@@ -830,6 +832,7 @@
     const code = makeCode();
     const p = peer = new Peer(ID_PREFIX + code, PEER_OPTS);
     setHostBusy(hostBtns[size === 4 ? 1 : 0]);
+    $joinRow.classList.add('hidden');
     netMsg('Creating a game…');
     joinTimer = setTimeout(() => {
       if (p === peer && !room) { netMsg("Couldn't reach the PeerJS server. Check your internet connection and try again.", true); leaveOnline(); }
