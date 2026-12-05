@@ -84,6 +84,16 @@ body {
   padding: 16px;
 }
 #overlay.hidden, .panel.hidden { display: none; }
+/* Menus have no scoreboard, so the main menu can use the whole screen's height instead of just the pitch's */
+#overlay:has(> #menuPanel:not(.hidden)) { position: fixed; inset: 0; z-index: 10; }
+@media (min-height: 860px) {
+  #menuPanel { width: min(460px, 100%); padding: 34px 34px 30px; }
+  #menuPanel h1 { margin-bottom: 22px; }
+  #menuPanel button.primary { min-height: 60px; margin: 14px 0; }
+  #menuPanel .clubbtn { padding-top: 12px; padding-bottom: 12px; margin-bottom: 8px; }
+  #menuPanel .online { margin-top: 20px; padding-top: 20px; gap: 10px; }
+  #menuPanel .controls { margin-top: 22px; padding-top: 18px; gap: 10px; }
+}
 .panel {
   width: min(440px, 100%);
   max-height: 100%;
