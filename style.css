@@ -254,7 +254,12 @@ kbd {
 .reward { margin: -8px 0 14px; font-weight: 600; color: var(--led); }
 .label.full { color: #ff8a7a; }
 
-.panel.club { width: min(1000px, 100%); padding: 16px 18px; text-align: left; }
+.panel.club {
+  width: min(1000px, 100%); height: 100%; padding: 16px 18px; text-align: left;
+  display: flex; flex-direction: column;
+  scrollbar-width: none;                 /* no scrollbar on the club screen itself */
+}
+.panel.club::-webkit-scrollbar { display: none; }
 .clubhead { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; margin-bottom: 12px; }
 .clubhead input {
   min-height: 44px; padding: 0 12px;
@@ -264,19 +269,31 @@ kbd {
 .clubhead input:focus-visible { outline: 3px solid var(--led); outline-offset: 2px; }
 .clubstats { display: flex; gap: 14px; font-size: 14px; color: var(--muted); white-space: nowrap; }
 .clubstats b { font: 700 22px/1 "Teko", sans-serif; color: var(--led); }
-.clubbody { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 18px; }
+.clubbody { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 18px; }
+/* Each column fills the screen's height: the pitch and the player list take whatever room is left */
+.squadcol, .cardscol { display: flex; flex-direction: column; min-height: 0; }
 .formrow {
   display: flex; gap: 6px; margin: 4px 0 10px; padding-bottom: 6px;
-  overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity;
-  scrollbar-width: thin; scrollbar-color: var(--muted) transparent;
+  flex: none; overflow-x: auto; overscroll-behavior-x: contain;
 }
-.formrow::-webkit-scrollbar { height: 6px; }
-.formrow::-webkit-scrollbar-thumb { background: var(--muted); border-radius: 3px; }
-.formrow button { flex: 0 0 auto; min-width: 74px; padding: 0 12px; min-height: 38px; font-size: 15px; scroll-snap-align: start; }
+.formrow button { flex: 0 0 auto; min-width: 74px; padding: 0 12px; min-height: 38px; font-size: 15px; }
+
+/* Always-visible scrollbars, big enough to grab and drag with a mouse:
+   sideways for the formations, up and down for your players */
+.formrow::-webkit-scrollbar { height: 12px; }
+.cardlist::-webkit-scrollbar { width: 12px; }
+.formrow::-webkit-scrollbar-track, .cardlist::-webkit-scrollbar-track { background: rgba(255, 255, 255, 0.08); border-radius: 6px; }
+.formrow::-webkit-scrollbar-thumb, .cardlist::-webkit-scrollbar-thumb {
+  background: var(--muted); border-radius: 6px; border: 2px solid transparent; background-clip: padding-box;
+}
+.formrow::-webkit-scrollbar-thumb:hover, .cardlist::-webkit-scrollbar-thumb:hover { background-color: #d3e6da; }
+@supports not selector(::-webkit-scrollbar) {
+  .formrow, .cardlist { scrollbar-width: auto; scrollbar-color: var(--muted) rgba(255, 255, 255, 0.08); }
+}
 .formrow button.active { background: var(--home); border-color: transparent; }
 
 .minipitch {
-  position: relative; aspect-ratio: 5 / 4; border-radius: 10px; overflow: hidden;
+  position: relative; flex: 1 1 auto; min-height: 220px; border-radius: 10px; overflow: hidden;
   background: repeating-linear-gradient(90deg, #3d9549 0 10%, #45a352 10% 20%);
   border: 2px solid rgba(255, 255, 255, 0.8);
 }
@@ -296,12 +313,12 @@ kbd {
 }
 .slot.sel .card, .tilewrap.sel .card { outline: 3px solid var(--led); outline-offset: 2px; }
 
-.clubactions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 10px 0 6px; }
+.clubactions { flex: none; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 10px 0 6px; }
 #equipBest { border-color: var(--led); color: var(--led); }
 #resetClub { color: #ff8a7a; }
 #resetClub.armed { background: #7d1d21; border-color: #e5484d; color: #fff; }
 .store {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px;
+  flex: none; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px;
   padding: 10px 12px; margin-bottom: 10px; border-radius: 10px;
   background: linear-gradient(120deg, rgba(255, 216, 74, 0.16), rgba(47, 125, 225, 0.16)); border: 1px solid var(--line);
 }
@@ -310,7 +327,7 @@ kbd {
 .store button.primary { width: auto; margin: 0; padding: 0 16px; font-size: 22px; }
 .cardlist {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px;
-  max-height: 330px; overflow-y: auto; padding: 4px 4px 4px 2px;
+  flex: 1 1 auto; min-height: 0; align-content: start; overflow-y: auto; padding: 4px 6px 4px 2px;
 }
 .tilewrap { display: grid; gap: 4px; align-content: start; }
 .tilebtn { min-height: 0; padding: 0; background: none; border: 0; border-radius: 12px; }
@@ -434,7 +451,8 @@ kbd {
   #packScene { position: fixed; z-index: 30; }
 }
 @media (max-width: 760px) {
-  .clubbody { grid-template-columns: minmax(0, 1fr); }
+  .clubbody { flex: none; grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+  .minipitch { flex: none; aspect-ratio: 5 / 4; min-height: 0; }
   .store { grid-template-columns: minmax(0, 1fr); }
   .store button.primary { width: 100%; }
   .card.mini { width: 54px; padding: 4px 4px 5px; border-radius: 10px 10px 14px 14px; }
@@ -448,7 +466,7 @@ kbd {
   .packrow .card .cface { width: 34px; height: 34px; }
   .clubhead { grid-template-columns: minmax(0, 1fr) auto; }
   .clubstats { grid-column: 1 / -1; grid-row: 2; }
-  .cardlist { max-height: none; }
+  .cardlist { flex: none; height: 60vh; }
   .clueitem b { font-size: 100px; }
 }
 
