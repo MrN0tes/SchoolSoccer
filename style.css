@@ -345,6 +345,42 @@ kbd {
 .tilewrap .tag { font-size: 12px; text-align: center; color: var(--led); }
 .tilewrap .sell { min-height: 30px; padding: 0 8px; font-size: 13px; }
 
+/* ---------- Market ---------- */
+.market .clubhead h2 { margin: 0; font-size: 40px; line-height: 1; }
+.mktmsg { flex: none; margin: 0 0 10px; padding: 10px 12px; border-radius: 10px; background: rgba(255, 216, 74, 0.12); border: 1px solid rgba(255, 216, 74, 0.4); color: #ffe58a; font-weight: 600; }
+.mktmsg.hidden { display: none; }
+/* Your listings: one row that scrolls sideways */
+.mktmine {
+  flex: none; display: flex; gap: 10px; overflow-x: auto; overscroll-behavior-x: contain;
+  margin: 4px 0 10px; padding: 4px 2px 8px; min-height: 64px;
+}
+.mktmine .tilewrap { flex: 0 0 112px; }
+.mktmine::-webkit-scrollbar { height: 12px; }
+.mktmine::-webkit-scrollbar-track { background: rgba(255, 255, 255, 0.08); border-radius: 6px; }
+.mktmine::-webkit-scrollbar-thumb { background: var(--muted); border-radius: 6px; border: 2px solid transparent; background-clip: padding-box; }
+@supports not selector(::-webkit-scrollbar) { .mktmine { scrollbar-width: auto; scrollbar-color: var(--muted) rgba(255, 255, 255, 0.08); } }
+.empty { margin: 8px 2px; font-size: 14px; color: var(--muted); grid-column: 1 / -1; }
+.mktbar { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.mktfilter { display: flex; gap: 6px; }
+.mktfilter button { min-height: 36px; min-width: 52px; padding: 0 10px; font-size: 14px; }
+.mktfilter button.active { background: var(--home); border-color: transparent; }
+#mktSort {
+  min-height: 36px; padding: 0 10px; font: 600 14px "Barlow", sans-serif;
+  color: var(--chalk); background: #0a140f; border: 1px solid var(--line); border-radius: 10px;
+}
+.tilewrap .from { font-size: 12px; text-align: center; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tilewrap .buy { min-height: 32px; padding: 0 8px; font-size: 14px; border-color: var(--led); color: var(--led); }
+.tilewrap .buy:disabled { border-color: var(--line); color: var(--muted); }
+#toast {
+  position: fixed; z-index: 60; left: 50%; bottom: 24px; transform: translateX(-50%);
+  max-width: min(92vw, 520px); padding: 12px 18px; border-radius: 12px;
+  background: #1d2a22; border: 1px solid var(--line); color: var(--chalk);
+  font: 600 15px/1.3 "Barlow", sans-serif; text-align: center; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  animation: pop 0.25s ease-out;
+}
+#toast.good { border-color: var(--led); }
+#toast.hidden { display: none; }
+
 /* Player cards */
 .card {
   position: relative; display: grid; justify-items: center; gap: 2px;
@@ -456,7 +492,7 @@ kbd {
 
 /* Small screens: the club and pack scene get the whole screen instead of the little pitch */
 @media (max-width: 760px), (max-height: 560px) {
-  #overlay:has(> #clubPanel:not(.hidden)) { position: fixed; inset: 0; z-index: 20; padding: 8px; background: rgba(6, 14, 10, 0.96); }
+  #overlay:has(> #clubPanel:not(.hidden)), #overlay:has(> #marketPanel:not(.hidden)) { position: fixed; inset: 0; z-index: 20; padding: 8px; background: rgba(6, 14, 10, 0.96); }
   .panel.club { height: 100%; }
   #packScene { position: fixed; z-index: 30; }
 }

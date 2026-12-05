@@ -28,10 +28,10 @@ window.Club = (() => {
 
   // ---------- Cards ----------
   const RARITY = {
-    bronze: { min: 48, max: 64, sell: 25, label: 'Bronze' },
-    silver: { min: 65, max: 74, sell: 50, label: 'Silver' },
-    gold:   { min: 75, max: 84, sell: 100, label: 'Gold' },
-    hero:   { min: 85, max: 94, sell: 200, label: 'Hero' }
+    bronze: { min: 48, max: 64, label: 'Bronze' },
+    silver: { min: 65, max: 74, label: 'Silver' },
+    gold:   { min: 75, max: 84, label: 'Gold' },
+    hero:   { min: 85, max: 94, label: 'Hero' }
   };
   const RARITY_ORDER = ['bronze', 'silver', 'gold', 'hero'];
   const rarityOf = ovr => ovr >= 85 ? 'hero' : ovr >= 75 ? 'gold' : ovr >= 65 ? 'silver' : 'bronze';
@@ -96,7 +96,8 @@ window.Club = (() => {
   const fmt = n => n.toLocaleString('en-US');
 
   function fresh() {
-    data = { v: 1, name: 'My Club', pts: 0, record: { w: 0, d: 0, l: 0 }, packsOpened: 0, nextId: 1, cards: [], formation: '2-2', squad: [] };
+    // listed: your players waiting on the Market. pendingBuy: a Market purchase that hasn't finished yet
+    data = { v: 1, name: 'My Club', pts: 0, record: { w: 0, d: 0, l: 0 }, packsOpened: 0, nextId: 1, cards: [], formation: '2-2', squad: [], listed: [], pendingBuy: null };
     const starters = [makeCard(58, 'GK'), makeCard(55, 'DEF'), makeCard(56, 'DEF'), makeCard(60, 'FWD'), makeCard(57, 'FWD')];
     data.cards = starters;
     data.squad = starters.map(c => c.id);
@@ -118,6 +119,8 @@ window.Club = (() => {
         if (typeof data.name !== 'string') data.name = 'My Club';
         if (cheatOn() && typeof data.cheatPts !== 'number') data.cheatPts = CHEAT_PTS;
         data.record = data.record || { w: 0, d: 0, l: 0 };
+        if (!Array.isArray(data.listed)) data.listed = [];
+        if (!data.pendingBuy || typeof data.pendingBuy !== 'object') data.pendingBuy = null;
         data.nextId = Math.max(+data.nextId || 0, ...data.cards.map(c => c.id + 1));
         return;
       }
@@ -292,14 +295,15 @@ window.Club = (() => {
       wrap.append(b);
       if (inSquad.has(c.id)) wrap.append(el('span', 'tag', 'In team'));
       else {
-        const price = RARITY[rarityOf(c.ovr)].sell;
-        const sell = el('button', 'sell', confirmSell === c.id ? `Sure? +${price}` : `Sell ${price}`);
+        // Selling puts the player on the Market: you get the points when someone buys them
+        const price = Market.price(c.ovr);
+        const sell = el('button', 'sell', confirmSell === c.id ? `Sure? List for ${fmt(price)}` : `Sell ${fmt(price)}`);
         sell.type = 'button';
+        sell.title = 'List this player on the Market';
         sell.addEventListener('click', () => {
           if (confirmSell !== c.id) { confirmSell = c.id; render(); return; }
-          data.cards = data.cards.filter(x => x.id !== c.id);
-          addPts(price); confirmSell = null; save();
-          render(); refreshMenu();
+          confirmSell = null;
+          Market.sell(c.id);
         });
         wrap.append(sell);
       }
@@ -379,7 +383,9 @@ window.Club = (() => {
     }
     clearTimeout(resetTimer);
     b.classList.remove('armed'); b.textContent = 'Reset club';
+    const wasListed = data.listed;
     fresh(); save();
+    Market.withdraw(wasListed);   // a fresh start: your old Market listings come down too
     sel = null; confirmSell = null;
     render(); refreshMenu();
   }
@@ -526,5 +532,16 @@ window.Club = (() => {
     return false;
   }
 
-  return { init, open, render, lineup, reward, teamOvr, escape, isOpen, packOpen, PACK_PRICE, name: () => data.name };
+  // What the Market needs to move players and points in and out of your club
+  const api = {
+    data: () => data, save, pts, fmt, cardEl, MAX_PLAYERS,
+    // Spend from whichever balance you're using now; remembers which, for a refund
+    spend(n) { const cheat = cheatOn(); addPts(-n); return cheat; },
+    refund(n, cheat) { if (cheat) { if (typeof data.cheatPts === 'number') data.cheatPts += n; } else data.pts += n; },
+    earn(n) { data.pts += n; },   // Market sales always pay real points
+    give(card) { const c = { ...card, id: data.nextId++ }; data.cards.push(c); return c; },
+    changed() { if (isOpen()) render(); refreshMenu(); }
+  };
+
+  return { init, open, render, lineup, reward, teamOvr, escape, isOpen, packOpen, PACK_PRICE, name: () => data.name, api };
 })();

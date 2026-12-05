@@ -121,7 +121,7 @@
     if (code === 'Space') { charging = true; charge = 0; }
     else if (code === 'KeyE' || code === 'KeyX') localEv.pass = true;
     else if (code === 'KeyQ' || code === 'KeyC') localEv.switch = true;
-    else if (code === 'Escape' && Club.escape(closeClub)) return;
+    else if (code === 'Escape' && (Club.escape(closeClub) || Market.escape(closeMarket))) return;
     else if (code === 'KeyP' || code === 'Escape') togglePause();
     else if (code === 'Enter' && isDemo() && !menuPanel.classList.contains('hidden')) startMatch('single');
   }
@@ -1242,8 +1242,10 @@
     overPanel.classList.toggle('hidden', name !== 'over');
     lobbyPanel.classList.toggle('hidden', name !== 'lobby');
     document.getElementById('clubPanel').classList.toggle('hidden', name !== 'club');
+    if (name !== 'market') Market.close();
+    document.getElementById('marketPanel').classList.toggle('hidden', name !== 'market');
     overlay.classList.toggle('hidden', !name);
-    const focus = { menu: 'startBtn', pause: 'resumeBtn', over: 'againBtn', club: 'clubBack' }[name];
+    const focus = { menu: 'startBtn', pause: 'resumeBtn', over: 'againBtn', club: 'clubBack', market: 'mktBack' }[name];
     if (focus) document.getElementById(focus).focus({ preventScroll: true });
     else if (document.activeElement) document.activeElement.blur();
   }
@@ -1263,6 +1265,9 @@
   function closeClub() { showPanel('menu'); document.getElementById('clubBtn').focus({ preventScroll: true }); }
   Club.init(closeClub);
   document.getElementById('clubBtn').addEventListener('click', () => { Club.open(); showPanel('club'); });
+  function closeMarket() { showPanel('menu'); document.getElementById('marketBtn').focus({ preventScroll: true }); }
+  Market.init(closeMarket);
+  document.getElementById('marketBtn').addEventListener('click', () => { showPanel('market'); Market.open(); });
   document.getElementById('resumeBtn').addEventListener('click', togglePause);
   document.getElementById('quitBtn').addEventListener('click', enterMenu);
   document.getElementById('menuBtn').addEventListener('click', () => { leaveOnline(); enterMenu(); netMsg(''); });

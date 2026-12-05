@@ -28,10 +28,30 @@ Click **My Club** on the main menu to manage your team for matches against the c
 - **Equip best:** puts your highest-rated team for the chosen formation on the pitch in one click.
 - **Reset club:** starts over with a new squad, 0 points and a clean record (click twice to confirm).
 - **Points:** finish a match against the computer to earn points: **250** for a win, **150** for a draw, **100** for a loss. Quitting a match early earns nothing.
-- **Packs:** 500 points buys a pack of 3 random players (bronze, silver, gold or a rare hero), opened with a reveal cut-scene. Your club holds up to 100 players; a pack needs room for its 3, so sell players you don't need (for points) to make space.
+- **Packs:** 500 points buys a pack of 3 random players (bronze, silver, gold or a rare hero), opened with a reveal cut-scene. Your club holds up to 100 players; a pack needs room for its 3, so sell players you don't need to make space.
 - **Saving:** your club, points and record save in your browser automatically, so they're still there after you close the tab. They're kept per browser and device.
 
 Your club is only used against the computer. Online 1v1 and 2v2 always use the standard teams.
+
+## Market
+
+Selling a player in My Club puts them on the **Market**, where everyone playing School Soccer can buy them with their points. You don't get anything when you list a player: you get the points when someone buys them, straight away if your game is open, otherwise the next time you open it. The buyer gets the player in their club.
+
+- **Price:** fixed by OVR, about 7.5% more for every point: OVR 48 costs 25 pts, 65 costs 85, 74 costs 164, 75 costs 176, 85 costs 363 and 94 costs 696.
+- **Your players for sale:** listed players leave your club until they're sold. Click **Cancel** to take one back.
+- Filter by position and sort by rating, price or newest.
+
+### Setting up the Market
+
+The Market keeps its listings in a free [Firebase](https://firebase.google.com/) database. Until it's set up, the Market says it isn't switched on and selling is paused.
+
+1. Go to the [Firebase console](https://console.firebase.google.com/) and click **Create a project** (Google Analytics isn't needed).
+2. In the menu, open **Build > Firestore Database**, click **Create database**, pick a location and start in **production mode**.
+3. Open the **Rules** tab, replace everything with the contents of `firestore.rules` and click **Publish**.
+4. Go to **Project settings** (the gear icon) > **Your apps**, click the web icon `</>`, give the app a name and click **Register app**. Firebase hosting isn't needed.
+5. Copy the `firebaseConfig = { ... }` values into `firebase-config.js`, so it reads `window.SCHOOL_SOCCER_FIREBASE = { apiKey: "...", ... };`
+
+The config values aren't secrets: every Firebase web app has them in its page. Points are kept in each player's browser, so the Market works on trust: someone who edits their browser's data could cheat.
 
 ## Playing online with friends
 
@@ -46,4 +66,7 @@ Everyone sees their own team in blue. Rings show who is who: yellow is you, ligh
 - `index.html` - the page and menus
 - `style.css` - the look
 - `club.js` - My Club: player cards, formations, points, packs and saving
+- `market.js` - the Market: listing, buying and getting paid
+- `firebase-config.js` - the Firebase settings for the Market
+- `firestore.rules` - the Market's database rules, to paste into Firebase
 - `script.js` - the game: physics, computer players, online play
