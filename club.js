@@ -237,10 +237,6 @@ window.Club = (() => {
 
   const isOpen = () => !$('clubPanel').classList.contains('hidden');
 
-  function setHint(text, bad) { const h = $('clubHint'); h.textContent = text; h.classList.toggle('bad', !!bad); }
-  // Nothing shows under the buttons until you do something, unless the browser can't save
-  const defaultHint = () => saveFailed
-    ? "This browser isn't letting the game save, so your club will reset when you close the tab." : '';
   const hasRoom = () => data.cards.length + PACK_SIZE <= MAX_PLAYERS;
 
   function render() {
@@ -304,7 +300,6 @@ window.Club = (() => {
           if (confirmSell !== c.id) { confirmSell = c.id; render(); return; }
           data.cards = data.cards.filter(x => x.id !== c.id);
           addPts(price); confirmSell = null; save();
-          setHint(`Sold ${c.name} for ${price} pts.`);
           render(); refreshMenu();
         });
         wrap.append(sell);
@@ -316,13 +311,12 @@ window.Club = (() => {
   function clickSlot(i) {
     confirmSell = null;
     if (sel && sel.slot !== undefined) {
-      if (sel.slot !== i) { const s = data.squad; [s[i], s[sel.slot]] = [s[sel.slot], s[i]]; save(); setHint('Swapped.'); }
+      if (sel.slot !== i) { const s = data.squad; [s[i], s[sel.slot]] = [s[sel.slot], s[i]]; save(); }
       sel = null;
     } else if (sel && sel.card !== undefined) {
       putIn(sel.card, i); sel = null;
     } else {
       sel = { slot: i };
-      setHint(`Now click a card below to bring them on, or another player to swap places.`);
     }
     render();
   }
@@ -331,31 +325,26 @@ window.Club = (() => {
     confirmSell = null;
     const at = data.squad.indexOf(id);
     if (sel && sel.slot !== undefined) {
-      if (at >= 0) { const s = data.squad; [s[at], s[sel.slot]] = [s[sel.slot], s[at]]; save(); setHint('Swapped.'); }
+      if (at >= 0) { const s = data.squad; [s[at], s[sel.slot]] = [s[sel.slot], s[at]]; save(); }
       else putIn(id, sel.slot);
       sel = null;
     } else if (at >= 0) {
       sel = { slot: at };
-      setHint('Now click a card to bring them on, or another player to swap places.');
     } else {
       sel = sel && sel.card === id ? null : { card: id };
-      setHint(sel ? 'Now click the player on the pitch to replace.' : defaultHint());
     }
     render();
   }
 
   function putIn(id, slot) {
-    const c = cardById(id), out = cardById(data.squad[slot]);
     data.squad[slot] = id;
     save();
-    const pos = slotsOf(data.formation)[slot].pos;
-    setHint(`${c.name} in for ${out.name}.` + (penalty(c.pos, pos) ? ` ${c.pos} playing ${pos}: rated ${effOvr(c, pos)} there.` : ''));
   }
 
   // Equip best: the five cards that give the highest team OVR in the current formation.
   // Only the top five cards of each position can be in the best team, so try every way of placing those.
   function equipBest() {
-    const slots = slotsOf(data.formation), before = teamOvr();
+    const slots = slotsOf(data.formation);
     const cand = [];
     for (const pos of Object.keys(STAT_BIAS)) cand.push(...data.cards.filter(c => c.pos === pos).sort((a, b) => b.ovr - a.ovr).slice(0, 5));
     // Current players first, so a tie keeps the team you already have
@@ -373,12 +362,9 @@ window.Club = (() => {
         pick.pop(); used.delete(c);
       }
     })(0, 0);
-    const ids = bestPick.map(c => c.id);
-    const same = ids.every((id, i) => id === data.squad[i]);
-    data.squad = ids;
+    data.squad = bestPick.map(c => c.id);
     save(); sel = null; confirmSell = null;
     render(); refreshMenu();
-    setHint(same ? 'Your best team is already playing.' : `Best team picked: Team OVR ${before} → ${teamOvr()}.`);
   }
 
   // Reset club: asks once, then starts over with a new squad, 0 pts and no record
@@ -397,11 +383,10 @@ window.Club = (() => {
     fresh(); save();
     sel = null; confirmSell = null;
     render(); refreshMenu();
-    setHint('Your club was reset. New squad, 0 pts, a clean record.');
   }
 
   function open() {
-    sel = null; confirmSell = null; setHint(defaultHint(), saveFailed); render();
+    sel = null; confirmSell = null; render();
     // Scroll the formation row so the one you're using is in view
     const fr = $('formRow'), act = fr.querySelector('.active');
     if (act) fr.scrollLeft = act.offsetLeft - (fr.clientWidth - act.offsetWidth) / 2;
@@ -505,7 +490,6 @@ window.Club = (() => {
   function closePack() {
     timers.forEach(clearTimeout); timers = [];
     $('packScene').className = 'hidden';
-    setHint(`${packCards.length} new players joined your club. Put them in your team from the list.`);
     render(); refreshMenu();
     if (packOnClose) packOnClose();
   }
@@ -521,10 +505,7 @@ window.Club = (() => {
       const before = cheatOn();
       setName(e.target.value.replace(/\s+/g, ' ').slice(0, 18) || 'My Club');
       save(); refreshMenu();
-      if (before !== cheatOn()) {
-        render();
-        setHint(cheatOn() ? 'Open sesame! You have 1,000,000 pts to spend.' : 'Back to your real points.');
-      }
+      if (before !== cheatOn()) render();   // the points shown change
     });
     $('equipBest').addEventListener('click', equipBest);
     // A mouse wheel scrolls the formation row sideways
