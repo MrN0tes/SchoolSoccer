@@ -6,6 +6,7 @@ window.Club = (() => {
   const KEY = 'schoolsoccer.club.v1';
   const PACK_PRICE = 500;
   const PACK_SIZE = 3;
+  const MAX_PLAYERS = 100;   // club size limit: a pack needs room for all its players
   const REWARD = { win: 250, draw: 150, loss: 100 };
 
   // ---------- Formations ----------
@@ -231,19 +232,22 @@ window.Club = (() => {
   const isOpen = () => !$('clubPanel').classList.contains('hidden');
 
   function setHint(text, bad) { const h = $('clubHint'); h.textContent = text; h.classList.toggle('bad', !!bad); }
+  // Nothing shows under the buttons until you do something, unless the browser can't save
   const defaultHint = () => saveFailed
-    ? "This browser isn't letting the game save, so your club will reset when you close the tab."
-    : 'Click a player on the pitch, then another player or a card below, to swap them.';
+    ? "This browser isn't letting the game save, so your club will reset when you close the tab." : '';
+  const hasRoom = () => data.cards.length + PACK_SIZE <= MAX_PLAYERS;
 
   function render() {
     $('clubName').value = data.name;
     $('clubPts').textContent = fmt(pts());
     $('clubRecord').textContent = `W${data.record.w} D${data.record.d} L${data.record.l}`;
     $('clubOvr').textContent = teamOvr();
-    $('clubCount').textContent = data.cards.length;
+    $('clubCount').textContent = `${data.cards.length}/${MAX_PLAYERS}`;
+    $('clubCount').parentElement.classList.toggle('full', !hasRoom());
     const buy = $('buyPack');
-    buy.disabled = pts() < PACK_PRICE;
-    buy.textContent = pts() < PACK_PRICE ? `Need ${PACK_PRICE - pts()} more pts` : `Open pack · ${PACK_PRICE} pts`;
+    buy.disabled = pts() < PACK_PRICE || !hasRoom();
+    buy.textContent = !hasRoom() ? 'Club full: sell players'
+      : pts() < PACK_PRICE ? `Need ${PACK_PRICE - pts()} more pts` : `Open pack · ${PACK_PRICE} pts`;
 
     // Formation buttons
     const fr = $('formRow');
@@ -401,7 +405,7 @@ window.Club = (() => {
   const packOpen = () => !$('packScene').classList.contains('hidden');
 
   function buyPack() {
-    if (pts() < PACK_PRICE) return;
+    if (pts() < PACK_PRICE || !hasRoom()) return;
     addPts(-PACK_PRICE);
     packCards = Array.from({ length: PACK_SIZE }, () => makeCard(rollOvr())).sort((a, b) => b.ovr - a.ovr);
     // The cards are yours as soon as you pay, even if the tab closes during the cut-scene

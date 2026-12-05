@@ -28,7 +28,7 @@ Click **My Club** on the main menu to manage your team for matches against the c
 - **Equip best:** puts your highest-rated team for the chosen formation on the pitch in one click.
 - **Reset club:** starts over with a new squad, 0 points and a clean record (click twice to confirm).
 - **Points:** finish a match against the computer to earn points: **250** for a win, **150** for a draw, **100** for a loss. Quitting a match early earns nothing.
-- **Packs:** 500 points buys a pack of 3 random players (bronze, silver, gold or a rare hero), opened with a reveal cut-scene. Sell players you don't need for points.
+- **Packs:** 500 points buys a pack of 3 random players (bronze, silver, gold or a rare hero), opened with a reveal cut-scene. Your club holds up to 100 players; a pack needs room for its 3, so sell players you don't need (for points) to make space.
 - **Saving:** your club, points and record save in your browser automatically, so they're still there after you close the tab. They're kept per browser and device.
 
 Your club is only used against the computer. Online 1v1 and 2v2 always use the standard teams.

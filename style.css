@@ -252,7 +252,7 @@ kbd {
 .clubbtn span { font: 700 22px/1 "Teko", sans-serif; letter-spacing: 0.06em; }
 .clubbtn small { font-size: 13px; color: var(--muted); }
 .reward { margin: -8px 0 14px; font-weight: 600; color: var(--led); }
-.note { margin: 6px 0 0; font-size: 13px; color: var(--muted); }
+.label.full { color: #ff8a7a; }
 
 .panel.club { width: min(1000px, 100%); padding: 16px 18px; text-align: left; }
 .clubhead { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 12px; margin-bottom: 12px; }

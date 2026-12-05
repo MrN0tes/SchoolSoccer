@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Teko:wght@500;600;700&family=Barlow:wght@400;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=9">
+  <link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
   <main id="game">
@@ -106,14 +106,13 @@
                 <button type="button" id="resetClub">Reset club</button>
               </div>
               <p id="clubHint" class="status" role="status" aria-live="polite"></p>
-              <p class="note">Win 250 pts · Draw 150 · Lose 100. Your club plays in matches against the computer only.</p>
             </div>
             <div class="cardscol">
               <div class="store">
                 <div><strong>Player pack</strong><span>3 random players: bronze, silver, gold or a rare hero</span></div>
                 <button type="button" id="buyPack" class="primary">Open pack · 500 pts</button>
               </div>
-              <p class="label">Your players (<span id="clubCount">0</span>)</p>
+              <p class="label">Your players (<span id="clubCount">0/100</span>)</p>
               <div class="cardlist" id="cardList"></div>
             </div>
           </div>
@@ -160,7 +159,7 @@
   </main>
   <script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
   <!-- Bump ?v= whenever style.css, club.js or script.js change, so browsers fetch the new files -->
-  <script src="club.js?v=9"></script>
-  <script src="script.js?v=9"></script>
+  <script src="club.js?v=10"></script>
+  <script src="script.js?v=10"></script>
 </body>
 </html>
