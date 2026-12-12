@@ -65,6 +65,10 @@ The config values aren't secrets: every Firebase web app has them in its page. P
 
 Everyone sees their own team in blue. Rings show who is who: yellow is you, light blue is a teammate, white is an opponent. If someone leaves mid-match, the computer takes over their player. Online play uses [PeerJS](https://peerjs.com/), so it needs an internet connection.
 
+## Roblox version
+
+The `roblox` folder has the game rebuilt for Roblox Studio: open `roblox/SchoolSoccer.rbxlx` (see `roblox/README.md`).
+
 ## Files
 
 - `index.html` - the page and menus
