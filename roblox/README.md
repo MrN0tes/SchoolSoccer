@@ -19,6 +19,10 @@ Clubs are saved in a DataStore and the Market lives in a MemoryStore. Both only 
 
 Without that, the game still runs in Studio, but clubs aren't kept and the full-time message says so.
 
+### Icon and thumbnails
+
+`art/icon.png` (512×512) is the game icon and `art/thumbnail-1.png` to `art/thumbnail-4.png` (1920×1080) are the thumbnails. Upload them on the Roblox Creator Dashboard: open the experience, then **Configure > Places > (the place) > Icon / Thumbnails**.
+
 ### Online with friends
 
 Host 1v1 or Host 2v2 gives a 5-letter code. A friend types it under **Friend's code** and presses Join. If they're in a different server of the same game, they're moved to yours. To try it in Studio: **Test > Clients and Servers**, 2 or more players.
