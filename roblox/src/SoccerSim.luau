@@ -135,6 +135,8 @@ function Sim.new()
 	g.state = "kickoff" -- intro | kickoff | play | goal | over
 	g.stateTimer = 1
 	g.mode = "demo" -- demo: AI vs AI behind the menu. single: you vs the computer.
+	-- host: an online match the server runs. guest: an online match drawn from the server's snapshots.
+	g.mySid = 0 -- which person in people is you
 	g.paused = false
 	g.difficulty = "normal"
 	g.kickoffTeam = "home"
@@ -163,7 +165,13 @@ function Game:isDemo(): boolean
 	return self.mode == "demo"
 end
 function Game:me()
-	return self.people[1]
+	for _, h in self.people do
+		if h.sid == self.mySid then return h end
+	end
+	return nil
+end
+function Game:isOnline(): boolean
+	return self.mode == "host" or self.mode == "guest"
 end
 function Game:controllerOf(p)
 	if self:isDemo() then return nil end
@@ -180,8 +188,9 @@ function Game:teamPlayers(team: string)
 	return t
 end
 
--- Everyone back to the standard 2-2; with cpu, the computer (away) uses that formation instead
-function Game:setupTeams(cpu: string?)
+-- Everyone back to the standard 2-2 with normal stats.
+-- club: your My Club lineup for the home team. cpu: the computer's formation for the away team.
+function Game:setupTeams(club, cpu: string?)
 	for _, team in { "home", "away" } do
 		for i, p in self:teamPlayers(team) do
 			local f = FORMATION[i]
@@ -192,6 +201,12 @@ function Game:setupTeams(cpu: string?)
 		for i, p in self:teamPlayers("away") do
 			local s = FORMATIONS[cpu][i]
 			p.role, p.ax, p.ay = s[1], s[2], s[3]
+		end
+	end
+	if club then
+		for i, p in self:teamPlayers("home") do
+			local s = club.slots[i]
+			p.role, p.ax, p.ay, p.hair, p.m = s.role, s.ax, s.ay, s.hair, s.m
 		end
 	end
 end
@@ -242,13 +257,31 @@ function Game:resetPositions(kickTeam: string)
 	end
 end
 
-function Game:startMatch(difficulty: string)
+-- Against the computer. club: your My Club lineup (nil plays the standard team)
+function Game:startMatch(difficulty: string, club)
 	self.mode = "single"
 	self.paused = false
 	self.difficulty = difficulty
-	self.people = { { team = "home", p = nil, inp = newInput() } }
+	self.mySid = 0
+	self.people = { { sid = 0, team = "home", p = nil, inp = newInput(), seq = 0 } }
 	self.cpuFormation = FORMATION_NAMES[math.random(1, #FORMATION_NAMES)]
-	self:setupTeams(self.cpuFormation)
+	self:setupTeams(club, self.cpuFormation)
+	self:kickOffMatch()
+end
+
+-- Online, on the server: people = { { sid, team }, ... }. Everyone plays the standard team.
+function Game:startOnline(people)
+	self.mode = "host"
+	self.paused = false
+	self.people = {}
+	for _, h in people do
+		table.insert(self.people, { sid = h.sid, team = h.team, p = nil, inp = newInput(), seq = 0 })
+	end
+	self:setupTeams(nil, nil)
+	self:kickOffMatch()
+end
+
+function Game:kickOffMatch()
 	self.score = { home = 0, away = 0 }
 	self.timeLeft = MATCH_SECONDS
 	self.kickoffTeam = if math.random() < 0.5 then "home" else "away" -- the coin toss
@@ -261,7 +294,8 @@ function Game:enterDemo()
 	self.mode = "demo"
 	self.paused = false
 	self.people = {}
-	self:setupTeams(nil)
+	self.mySid = 0
+	self:setupTeams(nil, nil)
 	self.score = { home = 0, away = 0 }
 	self:resetPositions("home")
 	self.state = "kickoff"
@@ -872,6 +906,175 @@ function Game:step(input)
 			self:onGoal("home")
 		end
 	end
+end
+
+-- ---------- Online ----------
+-- The server sends snapshots of its match about 30 times a second, packed small enough for
+-- an unreliable remote event (under 900 bytes). Each person: who they are, their team, the
+-- player they control and the last of their inputs the server has used.
+local STATES = { "intro", "kickoff", "play", "goal", "over" }
+local TEAM_CODE = { home = 1, away = 2 }
+local CODE_TEAM = { "home", "away" }
+
+function Game:snapshot(): buffer
+	local n = #self.players
+	local b = buffer.create(1 + n * 24 + 20 + 1 + 12 + 1 + #self.people * 7)
+	local o = 0
+	local function f32(v: number) buffer.writef32(b, o, v); o += 4 end
+	local function u8(v: number) buffer.writeu8(b, o, v); o += 1 end
+	u8(n)
+	for _, p in self.players do
+		f32(p.x); f32(p.y); f32(p.vx); f32(p.vy); f32(p.face); f32(p.stamina)
+	end
+	local ball = self.ball
+	f32(ball.x); f32(ball.y); f32(ball.vx); f32(ball.vy); f32(ball.spin % (TAU * 10 / 0.6))
+	u8(table.find(STATES, self.state) or 3)
+	f32(self.stateTimer); f32(self.timeLeft)
+	u8(math.min(255, self.score.home)); u8(math.min(255, self.score.away))
+	u8(if self.goalTeam then TEAM_CODE[self.goalTeam] else 0)
+	u8(TEAM_CODE[self.kickoffTeam])
+	u8(#self.people)
+	for _, h in self.people do
+		u8(h.sid); u8(TEAM_CODE[h.team])
+		u8(if h.p then (table.find(self.players, h.p) or 0) else 0)
+		buffer.writeu32(b, o, h.seq or 0); o += 4
+	end
+	return b
+end
+
+-- Guest: what your controls this step look like on the wire: { seq, x, y, sprint }
+function Sim.packInput(seq: number, x: number, y: number, sprint: boolean): buffer
+	local b = buffer.create(7)
+	buffer.writeu32(b, 0, seq)
+	buffer.writei8(b, 4, math.floor(clamp(x, -1, 1) * 100 + 0.5))
+	buffer.writei8(b, 5, math.floor(clamp(y, -1, 1) * 100 + 0.5))
+	buffer.writeu8(b, 6, if sprint then 1 else 0)
+	return b
+end
+function Sim.unpackInput(b: any)
+	if typeof(b) ~= "buffer" or buffer.len(b) ~= 7 then return nil end
+	return buffer.readu32(b, 0), buffer.readi8(b, 4) / 100, buffer.readi8(b, 5) / 100, buffer.readu8(b, 6) == 1
+end
+
+-- Guest: move your own player straight away from your keys, instead of waiting for the server
+function Game:predictMove(p, x: number, y: number, sprint: boolean)
+	local mag = hypot(x, y)
+	local speed = if sprint and mag > 0.1 and p.stamina > 0.02 then 4.6 else 3.4
+	self:movePlayer(p, x * speed, y * speed, 0.2)
+	p.x += p.vx; p.y += p.vy
+	self:clampPlayer(p)
+end
+
+-- Guest: the server's latest snapshot. Returns the state it was in before, or nil if it was bad.
+function Game:applySnapshot(b: any)
+	if typeof(b) ~= "buffer" or buffer.len(b) < 1 then return nil end
+	local n = buffer.readu8(b, 0)
+	if n ~= #self.players or buffer.len(b) < 1 + n * 24 + 20 + 1 + 12 + 1 then return nil end
+	local o = 1
+	local function f32(): number local v = buffer.readf32(b, o); o += 4; return v end
+	local function u8(): number local v = buffer.readu8(b, o); o += 1; return v end
+	local oldP = {}
+	for i, p in self.players do oldP[i] = { p.x, p.y } end
+	local ball = self.ball
+	local oldB = { ball.x, ball.y }
+	for _, p in self.players do
+		p.x, p.y, p.vx, p.vy, p.face, p.stamina = f32(), f32(), f32(), f32(), f32(), f32()
+	end
+	ball.x, ball.y, ball.vx, ball.vy, ball.spin = f32(), f32(), f32(), f32(), f32()
+	local prev = self.state
+	self.state = STATES[u8()] or self.state
+	self.stateTimer, self.timeLeft = f32(), f32()
+	self.score.home, self.score.away = u8(), u8()
+	self.goalTeam = CODE_TEAM[u8()]
+	self.kickoffTeam = CODE_TEAM[u8()] or self.kickoffTeam
+	local count = u8()
+	local ack = 0
+	local people = {}
+	for _ = 1, count do
+		if o + 7 > buffer.len(b) then break end
+		local sid, team, pi = u8(), u8(), u8()
+		local seq = buffer.readu32(b, o); o += 4
+		table.insert(people, { sid = sid, team = CODE_TEAM[team] or "home", p = self.players[pi], inp = newInput() })
+		if sid == self.mySid then ack = seq end
+	end
+	self.people = people
+
+	-- Replay the moves the server hasn't seen yet, so your player stays where your keys put it
+	local hist = {}
+	for _, h in self.history or {} do
+		if h.q > ack then table.insert(hist, h) end
+	end
+	local me = self:me()
+	local mp = me and me.p
+	if mp and self.state == "play" then
+		self.history = hist
+		local sx, sy = mp.x, mp.y
+		local atFeet = hypot(ball.x - sx, ball.y - sy) < PR + BR + 14
+		for _, h in hist do self:predictMove(mp, h.x, h.y, h.s) end
+		if atFeet then ball.x += mp.x - sx; ball.y += mp.y - sy end -- the ball you're dribbling comes too
+	else
+		self.history = {}
+	end
+
+	-- Hide small corrections by easing from where things were drawn; big ones (kickoff) just jump
+	for i, p in self.players do
+		local ox, oy = (p.ox or 0) + oldP[i][1] - p.x, (p.oy or 0) + oldP[i][2] - p.y
+		if hypot(ox, oy) > 60 then ox, oy = 0, 0 end
+		p.ox, p.oy = ox, oy
+	end
+	local bx, by = (ball.ox or 0) + oldB[1] - ball.x, (ball.oy or 0) + oldB[2] - ball.y
+	if hypot(bx, by) > 60 then bx, by = 0, 0 end
+	ball.ox, ball.oy = bx, by
+	if self.state == "kickoff" and prev ~= "kickoff" then self.trail = {} end
+	if self.state == "goal" and prev ~= "goal" then table.insert(self.events, "goal") end
+	if self.state == "kickoff" and prev ~= "kickoff" then table.insert(self.events, "kickoff") end
+	if self.state == "over" and prev ~= "over" then table.insert(self.events, "over") end
+	return prev
+end
+
+-- Guest, every step between snapshots: your player follows your keys, everything else glides at
+-- its last known speed. q, x, y, sprint: the input you're sending the server this step.
+function Game:guestStep(q: number, x: number, y: number, sprint: boolean)
+	self.history = self.history or {}
+	local me = self:me()
+	local mp = me and me.p
+	local state = self.state
+	if state == "play" and mp then
+		table.insert(self.history, { q = q, x = x, y = y, s = sprint })
+		if #self.history > 180 then table.remove(self.history, 1) end
+	end
+	local ball = self.ball
+	if state == "intro" then
+		for _, p in self.players do
+			p.x += p.vx; p.y += p.vy
+			p.anim += hypot(p.vx, p.vy) * 0.22
+		end
+	elseif state == "play" or state == "goal" then
+		local px, py = if mp then mp.x else 0, if mp then mp.y else 0
+		for _, p in self.players do
+			if p == mp and state == "play" then
+				self:predictMove(p, x, y, sprint)
+			else
+				p.x += p.vx; p.y += p.vy
+			end
+			p.anim += hypot(p.vx, p.vy) * 0.22
+		end
+		local atFeet = mp and state == "play" and hypot(ball.x - px, ball.y - py) < PR + BR + 14
+		if atFeet then
+			ball.x += mp.x - px; ball.y += mp.y - py
+		else
+			ball.x += ball.vx; ball.y += ball.vy
+		end
+		ball.vx *= FRICTION; ball.vy *= FRICTION
+		ball.spin += hypot(ball.vx, ball.vy) / BR
+		self:walls()
+		self:updateTrail()
+	end
+	for _, p in self.players do
+		p.ox = (p.ox or 0) * 0.8; p.oy = (p.oy or 0) * 0.8
+	end
+	ball.ox = (ball.ox or 0) * 0.8; ball.oy = (ball.oy or 0) * 0.8
+	if state == "kickoff" or state == "goal" or state == "intro" then self.stateTimer -= 1 / 60 end
 end
 
 return Sim

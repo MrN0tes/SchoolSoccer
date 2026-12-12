@@ -149,6 +149,8 @@ function Sim.new()
 	g.state = "kickoff" -- intro | kickoff | play | goal | over
 	g.stateTimer = 1
 	g.mode = "demo" -- demo: AI vs AI behind the menu. single: you vs the computer.
+	-- host: an online match the server runs. guest: an online match drawn from the server's snapshots.
+	g.mySid = 0 -- which person in people is you
 	g.paused = false
 	g.difficulty = "normal"
 	g.kickoffTeam = "home"
@@ -177,7 +179,13 @@ function Game:isDemo(): boolean
 	return self.mode == "demo"
 end
 function Game:me()
-	return self.people[1]
+	for _, h in self.people do
+		if h.sid == self.mySid then return h end
+	end
+	return nil
+end
+function Game:isOnline(): boolean
+	return self.mode == "host" or self.mode == "guest"
 end
 function Game:controllerOf(p)
 	if self:isDemo() then return nil end
@@ -194,8 +202,9 @@ function Game:teamPlayers(team: string)
 	return t
 end
 
--- Everyone back to the standard 2-2; with cpu, the computer (away) uses that formation instead
-function Game:setupTeams(cpu: string?)
+-- Everyone back to the standard 2-2 with normal stats.
+-- club: your My Club lineup for the home team. cpu: the computer's formation for the away team.
+function Game:setupTeams(club, cpu: string?)
 	for _, team in { "home", "away" } do
 		for i, p in self:teamPlayers(team) do
 			local f = FORMATION[i]
@@ -206,6 +215,12 @@ function Game:setupTeams(cpu: string?)
 		for i, p in self:teamPlayers("away") do
 			local s = FORMATIONS[cpu][i]
 			p.role, p.ax, p.ay = s[1], s[2], s[3]
+		end
+	end
+	if club then
+		for i, p in self:teamPlayers("home") do
+			local s = club.slots[i]
+			p.role, p.ax, p.ay, p.hair, p.m = s.role, s.ax, s.ay, s.hair, s.m
 		end
 	end
 end
@@ -256,13 +271,31 @@ function Game:resetPositions(kickTeam: string)
 	end
 end
 
-function Game:startMatch(difficulty: string)
+-- Against the computer. club: your My Club lineup (nil plays the standard team)
+function Game:startMatch(difficulty: string, club)
 	self.mode = "single"
 	self.paused = false
 	self.difficulty = difficulty
-	self.people = { { team = "home", p = nil, inp = newInput() } }
+	self.mySid = 0
+	self.people = { { sid = 0, team = "home", p = nil, inp = newInput(), seq = 0 } }
 	self.cpuFormation = FORMATION_NAMES[math.random(1, #FORMATION_NAMES)]
-	self:setupTeams(self.cpuFormation)
+	self:setupTeams(club, self.cpuFormation)
+	self:kickOffMatch()
+end
+
+-- Online, on the server: people = { { sid, team }, ... }. Everyone plays the standard team.
+function Game:startOnline(people)
+	self.mode = "host"
+	self.paused = false
+	self.people = {}
+	for _, h in people do
+		table.insert(self.people, { sid = h.sid, team = h.team, p = nil, inp = newInput(), seq = 0 })
+	end
+	self:setupTeams(nil, nil)
+	self:kickOffMatch()
+end
+
+function Game:kickOffMatch()
 	self.score = { home = 0, away = 0 }
 	self.timeLeft = MATCH_SECONDS
 	self.kickoffTeam = if math.random() < 0.5 then "home" else "away" -- the coin toss
@@ -275,7 +308,8 @@ function Game:enterDemo()
 	self.mode = "demo"
 	self.paused = false
 	self.people = {}
-	self:setupTeams(nil)
+	self.mySid = 0
+	self:setupTeams(nil, nil)
 	self.score = { home = 0, away = 0 }
 	self:resetPositions("home")
 	self.state = "kickoff"
@@ -888,24 +922,522 @@ function Game:step(input)
 	end
 end
 
+-- ---------- Online ----------
+-- The server sends snapshots of its match about 30 times a second, packed small enough for
+-- an unreliable remote event (under 900 bytes). Each person: who they are, their team, the
+-- player they control and the last of their inputs the server has used.
+local STATES = { "intro", "kickoff", "play", "goal", "over" }
+local TEAM_CODE = { home = 1, away = 2 }
+local CODE_TEAM = { "home", "away" }
+
+function Game:snapshot(): buffer
+	local n = #self.players
+	local b = buffer.create(1 + n * 24 + 20 + 1 + 12 + 1 + #self.people * 7)
+	local o = 0
+	local function f32(v: number) buffer.writef32(b, o, v); o += 4 end
+	local function u8(v: number) buffer.writeu8(b, o, v); o += 1 end
+	u8(n)
+	for _, p in self.players do
+		f32(p.x); f32(p.y); f32(p.vx); f32(p.vy); f32(p.face); f32(p.stamina)
+	end
+	local ball = self.ball
+	f32(ball.x); f32(ball.y); f32(ball.vx); f32(ball.vy); f32(ball.spin % (TAU * 10 / 0.6))
+	u8(table.find(STATES, self.state) or 3)
+	f32(self.stateTimer); f32(self.timeLeft)
+	u8(math.min(255, self.score.home)); u8(math.min(255, self.score.away))
+	u8(if self.goalTeam then TEAM_CODE[self.goalTeam] else 0)
+	u8(TEAM_CODE[self.kickoffTeam])
+	u8(#self.people)
+	for _, h in self.people do
+		u8(h.sid); u8(TEAM_CODE[h.team])
+		u8(if h.p then (table.find(self.players, h.p) or 0) else 0)
+		buffer.writeu32(b, o, h.seq or 0); o += 4
+	end
+	return b
+end
+
+-- Guest: what your controls this step look like on the wire: { seq, x, y, sprint }
+function Sim.packInput(seq: number, x: number, y: number, sprint: boolean): buffer
+	local b = buffer.create(7)
+	buffer.writeu32(b, 0, seq)
+	buffer.writei8(b, 4, math.floor(clamp(x, -1, 1) * 100 + 0.5))
+	buffer.writei8(b, 5, math.floor(clamp(y, -1, 1) * 100 + 0.5))
+	buffer.writeu8(b, 6, if sprint then 1 else 0)
+	return b
+end
+function Sim.unpackInput(b: any)
+	if typeof(b) ~= "buffer" or buffer.len(b) ~= 7 then return nil end
+	return buffer.readu32(b, 0), buffer.readi8(b, 4) / 100, buffer.readi8(b, 5) / 100, buffer.readu8(b, 6) == 1
+end
+
+-- Guest: move your own player straight away from your keys, instead of waiting for the server
+function Game:predictMove(p, x: number, y: number, sprint: boolean)
+	local mag = hypot(x, y)
+	local speed = if sprint and mag > 0.1 and p.stamina > 0.02 then 4.6 else 3.4
+	self:movePlayer(p, x * speed, y * speed, 0.2)
+	p.x += p.vx; p.y += p.vy
+	self:clampPlayer(p)
+end
+
+-- Guest: the server's latest snapshot. Returns the state it was in before, or nil if it was bad.
+function Game:applySnapshot(b: any)
+	if typeof(b) ~= "buffer" or buffer.len(b) < 1 then return nil end
+	local n = buffer.readu8(b, 0)
+	if n ~= #self.players or buffer.len(b) < 1 + n * 24 + 20 + 1 + 12 + 1 then return nil end
+	local o = 1
+	local function f32(): number local v = buffer.readf32(b, o); o += 4; return v end
+	local function u8(): number local v = buffer.readu8(b, o); o += 1; return v end
+	local oldP = {}
+	for i, p in self.players do oldP[i] = { p.x, p.y } end
+	local ball = self.ball
+	local oldB = { ball.x, ball.y }
+	for _, p in self.players do
+		p.x, p.y, p.vx, p.vy, p.face, p.stamina = f32(), f32(), f32(), f32(), f32(), f32()
+	end
+	ball.x, ball.y, ball.vx, ball.vy, ball.spin = f32(), f32(), f32(), f32(), f32()
+	local prev = self.state
+	self.state = STATES[u8()] or self.state
+	self.stateTimer, self.timeLeft = f32(), f32()
+	self.score.home, self.score.away = u8(), u8()
+	self.goalTeam = CODE_TEAM[u8()]
+	self.kickoffTeam = CODE_TEAM[u8()] or self.kickoffTeam
+	local count = u8()
+	local ack = 0
+	local people = {}
+	for _ = 1, count do
+		if o + 7 > buffer.len(b) then break end
+		local sid, team, pi = u8(), u8(), u8()
+		local seq = buffer.readu32(b, o); o += 4
+		table.insert(people, { sid = sid, team = CODE_TEAM[team] or "home", p = self.players[pi], inp = newInput() })
+		if sid == self.mySid then ack = seq end
+	end
+	self.people = people
+
+	-- Replay the moves the server hasn't seen yet, so your player stays where your keys put it
+	local hist = {}
+	for _, h in self.history or {} do
+		if h.q > ack then table.insert(hist, h) end
+	end
+	local me = self:me()
+	local mp = me and me.p
+	if mp and self.state == "play" then
+		self.history = hist
+		local sx, sy = mp.x, mp.y
+		local atFeet = hypot(ball.x - sx, ball.y - sy) < PR + BR + 14
+		for _, h in hist do self:predictMove(mp, h.x, h.y, h.s) end
+		if atFeet then ball.x += mp.x - sx; ball.y += mp.y - sy end -- the ball you're dribbling comes too
+	else
+		self.history = {}
+	end
+
+	-- Hide small corrections by easing from where things were drawn; big ones (kickoff) just jump
+	for i, p in self.players do
+		local ox, oy = (p.ox or 0) + oldP[i][1] - p.x, (p.oy or 0) + oldP[i][2] - p.y
+		if hypot(ox, oy) > 60 then ox, oy = 0, 0 end
+		p.ox, p.oy = ox, oy
+	end
+	local bx, by = (ball.ox or 0) + oldB[1] - ball.x, (ball.oy or 0) + oldB[2] - ball.y
+	if hypot(bx, by) > 60 then bx, by = 0, 0 end
+	ball.ox, ball.oy = bx, by
+	if self.state == "kickoff" and prev ~= "kickoff" then self.trail = {} end
+	if self.state == "goal" and prev ~= "goal" then table.insert(self.events, "goal") end
+	if self.state == "kickoff" and prev ~= "kickoff" then table.insert(self.events, "kickoff") end
+	if self.state == "over" and prev ~= "over" then table.insert(self.events, "over") end
+	return prev
+end
+
+-- Guest, every step between snapshots: your player follows your keys, everything else glides at
+-- its last known speed. q, x, y, sprint: the input you're sending the server this step.
+function Game:guestStep(q: number, x: number, y: number, sprint: boolean)
+	self.history = self.history or {}
+	local me = self:me()
+	local mp = me and me.p
+	local state = self.state
+	if state == "play" and mp then
+		table.insert(self.history, { q = q, x = x, y = y, s = sprint })
+		if #self.history > 180 then table.remove(self.history, 1) end
+	end
+	local ball = self.ball
+	if state == "intro" then
+		for _, p in self.players do
+			p.x += p.vx; p.y += p.vy
+			p.anim += hypot(p.vx, p.vy) * 0.22
+		end
+	elseif state == "play" or state == "goal" then
+		local px, py = if mp then mp.x else 0, if mp then mp.y else 0
+		for _, p in self.players do
+			if p == mp and state == "play" then
+				self:predictMove(p, x, y, sprint)
+			else
+				p.x += p.vx; p.y += p.vy
+			end
+			p.anim += hypot(p.vx, p.vy) * 0.22
+		end
+		local atFeet = mp and state == "play" and hypot(ball.x - px, ball.y - py) < PR + BR + 14
+		if atFeet then
+			ball.x += mp.x - px; ball.y += mp.y - py
+		else
+			ball.x += ball.vx; ball.y += ball.vy
+		end
+		ball.vx *= FRICTION; ball.vy *= FRICTION
+		ball.spin += hypot(ball.vx, ball.vy) / BR
+		self:walls()
+		self:updateTrail()
+	end
+	for _, p in self.players do
+		p.ox = (p.ox or 0) * 0.8; p.oy = (p.oy or 0) * 0.8
+	end
+	ball.ox = (ball.ox or 0) * 0.8; ball.oy = (ball.oy or 0) * 0.8
+	if state == "kickoff" or state == "goal" or state == "intro" then self.stateTimer -= 1 / 60 end
+end
+
 return Sim
 ]]></string>
       </Properties>
     </Item>
+    <Item class="ModuleScript" referent="3">
+      <Properties>
+        <string name="Name">ClubCore</string>
+        <string name="Source"><![CDATA[-- My Club rules, shared by the server (which keeps your club) and the screen (which shows it).
+-- The same numbers as the browser game's club.js and market.js.
+
+local Core = {}
+
+Core.PACK_PRICE = 500
+Core.PACK_SIZE = 3
+Core.MAX_PLAYERS = 100 -- club size limit: a pack needs room for all its players
+Core.MAX_LISTED = 10 -- most players one club can have for sale on the Market at once
+Core.REWARD = { win = 250, draw = 150, loss = 100 }
+Core.CHEAT_NAME = "opensesame"
+Core.CHEAT_PTS = 1000000
+
+-- ---------- Formations ----------
+-- Slot 1 is always the keeper. ax: 0 = own goal line, 0.5 = halfway. ay: 0 = top, 1 = bottom.
+Core.FORMATIONS = {
+	["2-2"] = { { "GK", 0.03, 0.5 }, { "DEF", 0.20, 0.30 }, { "DEF", 0.20, 0.70 }, { "FWD", 0.40, 0.35 }, { "FWD", 0.40, 0.65 } },
+	["1-2-1"] = { { "GK", 0.03, 0.5 }, { "DEF", 0.17, 0.50 }, { "MID", 0.29, 0.24 }, { "MID", 0.29, 0.76 }, { "FWD", 0.42, 0.50 } },
+	["2-1-1"] = { { "GK", 0.03, 0.5 }, { "DEF", 0.18, 0.30 }, { "DEF", 0.18, 0.70 }, { "MID", 0.30, 0.50 }, { "FWD", 0.42, 0.50 } },
+	["1-1-2"] = { { "GK", 0.03, 0.5 }, { "DEF", 0.17, 0.50 }, { "MID", 0.29, 0.50 }, { "FWD", 0.40, 0.30 }, { "FWD", 0.40, 0.70 } },
+	["3-1"] = { { "GK", 0.03, 0.5 }, { "DEF", 0.20, 0.17 }, { "DEF", 0.13, 0.50 }, { "DEF", 0.20, 0.83 }, { "FWD", 0.42, 0.50 } },
+	["1-3"] = { { "GK", 0.03, 0.5 }, { "DEF", 0.17, 0.50 }, { "FWD", 0.38, 0.15 }, { "FWD", 0.43, 0.50 }, { "FWD", 0.38, 0.85 } },
+	["1-1-1-1"] = { { "GK", 0.03, 0.5 }, { "DEF", 0.12, 0.50 }, { "MID", 0.21, 0.50 }, { "MID", 0.31, 0.50 }, { "FWD", 0.42, 0.50 } },
+	["4"] = { { "GK", 0.03, 0.5 }, { "DEF", 0.18, 0.10 }, { "DEF", 0.18, 0.37 }, { "DEF", 0.18, 0.63 }, { "DEF", 0.18, 0.90 } },
+}
+Core.FORMATION_NAMES = { "2-2", "1-2-1", "2-1-1", "1-1-2", "3-1", "1-3", "1-1-1-1", "4" }
+
+function Core.slotsOf(f: string)
+	local out = {}
+	for i, s in Core.FORMATIONS[f] do
+		out[i] = { pos = s[1], ax = s[2], ay = s[3] }
+	end
+	return out
+end
+
+-- ---------- Cards ----------
+Core.RARITY = {
+	bronze = { min = 48, max = 64, label = "Bronze" },
+	silver = { min = 65, max = 74, label = "Silver" },
+	gold = { min = 75, max = 84, label = "Gold" },
+	hero = { min = 85, max = 94, label = "Hero" },
+}
+function Core.rarityOf(ovr: number): string
+	return if ovr >= 85 then "hero" elseif ovr >= 75 then "gold" elseif ovr >= 65 then "silver" else "bronze"
+end
+Core.STAT_NAMES = { field = { "PAC", "SHO", "PAS", "DEF" }, GK = { "DIV", "REF", "POS", "KIC" } }
+local STAT_BIAS = { FWD = { 3, 7, -2, -16 }, MID = { 0, -1, 7, -4 }, DEF = { -2, -15, -2, 8 }, GK = { 2, 3, 0, -9 } }
+Core.POSITIONS = { "GK", "DEF", "MID", "FWD" }
+local POS_WEIGHT = { { "GK", 0.15 }, { "DEF", 0.3 }, { "MID", 0.25 }, { "FWD", 0.3 } }
+local FIRST = { "Alex", "Sam", "Jordan", "Riley", "Casey", "Max", "Leo", "Noah", "Eli", "Theo", "Kai", "Milo", "Ezra", "Jude",
+	"Ava", "Mia", "Zoe", "Ivy", "Nia", "Ella", "Ruby", "Lena", "Maya", "Sofia", "Omar", "Ravi", "Tariq", "Kenji", "Mateo",
+	"Luca", "Finn", "Owen", "Remy", "Ari", "Dani", "Jamie", "Rowan", "Sasha", "Tomas", "Yusuf" }
+local LAST = { "Hart", "Brooks", "Reed", "Lane", "Stone", "Fox", "Wells", "Price", "Hayes", "Cole", "Ford", "West", "Banks",
+	"Shaw", "Grant", "Mills", "Ward", "Hale", "Quinn", "Rhodes", "Okafor", "Silva", "Nakamura", "Patel", "Novak", "Moreno",
+	"Kowal", "Larsen", "Duarte", "Mensah", "Rossi", "Byrne", "Kim", "Haddad", "Ortiz", "Achebe", "Lindqvist", "Costa",
+	"Petrov", "Adeyemi" }
+local HAIR = { "#2b1d14", "#4a2f1b", "#111111", "#c58c4f", "#e6c27a", "#6b3e26", "#8a4b2a", "#d9d2c5" }
+local SKIN = { "#f2d0b1", "#e0ac7e", "#c68a5a", "#9c6a45", "#6f4a30", "#4b3020" }
+
+local function pick(a)
+	return a[math.random(1, #a)]
+end
+
+local function randomPos(): string
+	local r = math.random()
+	for _, e in POS_WEIGHT do
+		r -= e[2]
+		if r < 0 then return e[1] end
+	end
+	return "FWD"
+end
+
+-- A new card. d: the club it's for (it takes the club's next id)
+function Core.makeCard(d, ovr: number, pos: string?)
+	local p = pos or randomPos()
+	local st = {}
+	for i, b in STAT_BIAS[p] do
+		st[i] = math.clamp(ovr + b + math.random(-5, 5), 25, 99)
+	end
+	local c = { id = d.nextId, name = `{pick(FIRST)} {pick(LAST)}`, pos = p, ovr = ovr, st = st, hair = pick(HAIR), skin = pick(SKIN) }
+	d.nextId += 1
+	return c
+end
+
+-- Each card in a pack: mostly bronze and silver, sometimes gold, rarely a hero
+function Core.rollOvr(): number
+	local r = math.random()
+	local tier = if r < 0.03 then "hero" elseif r < 0.18 then "gold" elseif r < 0.55 then "silver" else "bronze"
+	local t = Core.RARITY[tier]
+	-- Lower ratings in a tier are more common than higher ones
+	return t.min + math.floor(math.random() ^ 1.6 * (t.max - t.min + 1))
+end
+
+-- ---------- Save data ----------
+-- listed: your players waiting on the Market. pendingBuy: a Market purchase that hasn't finished yet
+function Core.fresh()
+	local d = {
+		v = 1, name = "My Club", pts = 0, record = { w = 0, d = 0, l = 0 }, packsOpened = 0, nextId = 1,
+		cards = {}, formation = "2-2", squad = {}, listed = {}, pendingBuy = nil,
+	}
+	local starters = { Core.makeCard(d, 58, "GK"), Core.makeCard(d, 55, "DEF"), Core.makeCard(d, 56, "DEF"), Core.makeCard(d, 60, "FWD"), Core.makeCard(d, 57, "FWD") }
+	d.cards = starters
+	for i, c in starters do d.squad[i] = c.id end
+	return d
+end
+
+function Core.validCard(c): boolean
+	return type(c) == "table" and type(c.id) == "number" and type(c.ovr) == "number" and STAT_BIAS[c.pos] ~= nil
+		and type(c.st) == "table" and #c.st == 4 and type(c.name) == "string"
+end
+
+function Core.cardById(d, id: number)
+	for _, c in d.cards do
+		if c.id == id then return c end
+	end
+	return nil
+end
+
+function Core.valid(d): boolean
+	if type(d) ~= "table" or type(d.cards) ~= "table" or type(d.squad) ~= "table" or #d.squad ~= 5 then return false end
+	for _, c in d.cards do
+		if not Core.validCard(c) then return false end
+	end
+	local seen = {}
+	for _, id in d.squad do
+		if seen[id] or not Core.cardById(d, id) then return false end
+		seen[id] = true
+	end
+	return true
+end
+
+-- Fill in anything an older save is missing
+function Core.tidy(d)
+	if not Core.FORMATIONS[d.formation] then d.formation = "2-2" end
+	d.pts = math.max(0, math.floor(tonumber(d.pts) or 0))
+	if type(d.name) ~= "string" then d.name = "My Club" end
+	if Core.cheatOn(d) and type(d.cheatPts) ~= "number" then d.cheatPts = Core.CHEAT_PTS end
+	d.record = d.record or { w = 0, d = 0, l = 0 }
+	if type(d.listed) ~= "table" then d.listed = {} end
+	if type(d.pendingBuy) ~= "table" then d.pendingBuy = nil end
+	local next = tonumber(d.nextId) or 0
+	for _, c in d.cards do next = math.max(next, c.id + 1) end
+	d.nextId = next
+	d.packsOpened = tonumber(d.packsOpened) or 0
+	return d
+end
+
+-- Secret: name your club "opensesame" for 1,000,000 pts to spend. It's a separate balance: rename the
+-- club and your real points come back untouched; use the name again and it's a fresh 1,000,000.
+function Core.cheatOn(d): boolean
+	return string.lower((string.gsub(d.name, "^%s*(.-)%s*$", "%1"))) == Core.CHEAT_NAME
+end
+function Core.pts(d): number
+	return if Core.cheatOn(d) then d.cheatPts or 0 else d.pts
+end
+function Core.addPts(d, n: number)
+	if Core.cheatOn(d) then d.cheatPts = math.max(0, (d.cheatPts or 0) + n) else d.pts = math.max(0, d.pts + n) end
+end
+function Core.setName(d, name: string)
+	local was = Core.cheatOn(d)
+	d.name = name
+	if Core.cheatOn(d) and not was then d.cheatPts = Core.CHEAT_PTS end
+	if not Core.cheatOn(d) then d.cheatPts = nil end
+end
+
+-- 1234567 -> "1,234,567"
+function Core.fmt(n: number): string
+	local s = tostring(math.floor(n))
+	local neg = string.sub(s, 1, 1) == "-"
+	if neg then s = string.sub(s, 2) end
+	local out = string.reverse((string.gsub(string.reverse(s), "(%d%d%d)", "%1,")))
+	if string.sub(out, 1, 1) == "," then out = string.sub(out, 2) end
+	return (if neg then "-" else "") .. out
+end
+
+-- ---------- Ratings ----------
+-- How much a player loses out of position
+function Core.penalty(cardPos: string, slotPos: string): number
+	if cardPos == slotPos then return 0 end
+	if cardPos == "GK" or slotPos == "GK" then return 25 end
+	if (cardPos == "DEF" and slotPos == "FWD") or (cardPos == "FWD" and slotPos == "DEF") then return 10 end
+	return 5
+end
+function Core.effOvr(c, slotPos: string): number
+	return math.max(1, c.ovr - Core.penalty(c.pos, slotPos))
+end
+
+local function round(v: number): number
+	return math.floor(v + 0.5)
+end
+Core.round = round
+
+function Core.teamOvr(d): number
+	local slots = Core.slotsOf(d.formation)
+	local sum = 0
+	for i, id in d.squad do
+		local c = Core.cardById(d, id)
+		if c then sum += Core.effOvr(c, slots[i].pos) end
+	end
+	return round(sum / 5)
+end
+
+-- A rating of 75 plays like the normal game; each point above or below changes things by half a percent
+local function factor(v: number): number
+	return 1 + (v - 75) * 0.005
+end
+
+-- What the match needs for your team: each slot's role, spot and stat multipliers
+function Core.lineup(d)
+	local slots = Core.slotsOf(d.formation)
+	local out = { name = d.name, slots = {} }
+	for i, s in slots do
+		local c = Core.cardById(d, d.squad[i])
+		local pen, e = Core.penalty(c.pos, s.pos), Core.effOvr(c, s.pos)
+		local m
+		if pen >= 25 then
+			local f = factor(e)
+			m = { pac = f, sho = f, pas = f, def = f, gk = f }
+		elseif c.pos == "GK" then
+			local div, ref, pos, kic = c.st[1], c.st[2], c.st[3], c.st[4]
+			m = { gk = factor((div + ref + pos) / 3), pac = factor((div + pos) / 2), sho = factor(kic), pas = factor(kic), def = 1 }
+		else
+			local kk = 1 - pen * 0.006
+			m = { pac = factor(c.st[1]) * kk, sho = factor(c.st[2]) * kk, pas = factor(c.st[3]) * kk, def = factor(c.st[4]) * kk, gk = factor(e) }
+		end
+		out.slots[i] = { role = string.lower(s.pos), ax = s.ax, ay = s.ay, hair = c.hair, name = c.name, m = m }
+	end
+	return out
+end
+
+-- Equip best: the five cards that give the highest team OVR in the current formation.
+-- Only the top five cards of each position can be in the best team, so try every way of placing those.
+function Core.equipBest(d)
+	local slots = Core.slotsOf(d.formation)
+	local inSquad = {}
+	for _, id in d.squad do inSquad[id] = true end
+	local cand = {}
+	for _, pos in Core.POSITIONS do
+		local list = {}
+		for _, c in d.cards do
+			if c.pos == pos then table.insert(list, c) end
+		end
+		table.sort(list, function(a, b)
+			if a.ovr ~= b.ovr then return a.ovr > b.ovr end
+			return a.id < b.id
+		end)
+		for i = 1, math.min(5, #list) do table.insert(cand, list[i]) end
+	end
+	-- Current players first, so a tie keeps the team you already have
+	local ordered = {}
+	for _, c in cand do if inSquad[c.id] then table.insert(ordered, c) end end
+	for _, c in cand do if not inSquad[c.id] then table.insert(ordered, c) end end
+	local top = 0
+	for _, c in ordered do top = math.max(top, c.ovr) end
+	local best, bestPick = -1, nil
+	local chosen, used = {}, {}
+	local function place(i: number, sum: number)
+		if sum + (5 - i) * top <= best then return end -- can't beat the best found so far
+		if i == 5 then
+			best = sum
+			bestPick = table.clone(chosen)
+			return
+		end
+		for _, c in ordered do
+			if not used[c] then
+				used[c] = true
+				chosen[i + 1] = c
+				place(i + 1, sum + Core.effOvr(c, slots[i + 1].pos))
+				chosen[i + 1] = nil
+				used[c] = nil
+			end
+		end
+	end
+	place(0, 0)
+	if bestPick then
+		for i, c in bestPick do d.squad[i] = c.id end
+	end
+end
+
+-- ---------- Market ----------
+-- Fixed price from the rating: every point of OVR costs about 7.5% more.
+-- 48 -> 25 pts, 65 -> 85, 74 -> 164, 75 -> 176, 85 -> 363, 94 -> 696
+function Core.price(ovr: number): number
+	return round(25 * 1.075 ^ (ovr - 48))
+end
+
+-- A random formation for the computer, different every game
+function Core.randomFormation(): string
+	return Core.FORMATION_NAMES[math.random(1, #Core.FORMATION_NAMES)]
+end
+
+return Core
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="Folder" referent="4">
+      <Properties>
+        <string name="Name">Remotes</string>
+      </Properties>
+      <Item class="RemoteFunction" referent="5">
+        <Properties>
+          <string name="Name">ClubRequest</string>
+        </Properties>
+      </Item>
+      <Item class="RemoteEvent" referent="6">
+        <Properties>
+          <string name="Name">ClubPush</string>
+        </Properties>
+      </Item>
+      <Item class="RemoteEvent" referent="7">
+        <Properties>
+          <string name="Name">Room</string>
+        </Properties>
+      </Item>
+      <Item class="UnreliableRemoteEvent" referent="8">
+        <Properties>
+          <string name="Name">RoomInput</string>
+        </Properties>
+      </Item>
+      <Item class="UnreliableRemoteEvent" referent="9">
+        <Properties>
+          <string name="Name">RoomSnap</string>
+        </Properties>
+      </Item>
+    </Item>
   </Item>
-  <Item class="StarterPlayer" referent="3">
+  <Item class="StarterPlayer" referent="10">
     <Properties>
       <string name="Name">StarterPlayer</string>
     </Properties>
-    <Item class="StarterPlayerScripts" referent="4">
+    <Item class="StarterPlayerScripts" referent="11">
       <Properties>
         <string name="Name">StarterPlayerScripts</string>
       </Properties>
-      <Item class="LocalScript" referent="5">
+      <Item class="LocalScript" referent="12">
         <Properties>
           <string name="Name">SchoolSoccerClient</string>
-          <string name="Source"><![CDATA[-- School Soccer: the screen. Draws the match from SoccerSim with Roblox 2D interface objects,
--- and turns your keys, touches or controller into moves. Same look and controls as the browser match.
+          <string name="Source"><![CDATA[-- School Soccer: the screen. Draws the match from SoccerSim with Roblox 2D interface objects, turns your
+-- keys, touches or controller into moves, and runs the menus: My Club, the Market and online play.
+-- Same look and controls as the browser game.
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -914,6 +1446,16 @@ local StarterGui = game:GetService("StarterGui")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local Sim = require(ReplicatedStorage:WaitForChild("SoccerSim"))
+local Ui = require(script:WaitForChild("Ui"))
+local Club = require(script:WaitForChild("ClubClient"))
+local ClubScreen = require(script:WaitForChild("ClubScreen"))
+local MarketScreen = require(script:WaitForChild("MarketScreen"))
+local PackScene = require(script:WaitForChild("PackScene"))
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local Room = Remotes:WaitForChild("Room")
+local RoomInput = Remotes:WaitForChild("RoomInput")
+local RoomSnap = Remotes:WaitForChild("RoomSnap")
+local Core = Club.Core
 
 local player = Players.LocalPlayer
 local W, H, F, TAU = Sim.W, Sim.H, Sim.F, Sim.TAU
@@ -935,21 +1477,14 @@ local C = {
 	black = Color3.new(0, 0, 0),
 }
 local LINE_T = 0.86 -- the faint "line" colour: chalk at 14%
-
--- Teko (the scoreboard font) is closest to Oswald on Roblox; Barlow to Gotham
-local function fontOf(name: string, weight: Enum.FontWeight): Font
-	local ok, f = pcall(function()
-		return Font.new(Font.fromEnum((Enum.Font :: any)[name]).Family, weight)
-	end)
-	return if ok then f else Font.fromEnum(Enum.Font.GothamBold)
-end
-local DISPLAY = fontOf("Oswald", Enum.FontWeight.Bold)
-local DISPLAY_SEMI = fontOf("Oswald", Enum.FontWeight.SemiBold)
-local BODY = fontOf("Gotham", Enum.FontWeight.Medium)
-local BODY_BOLD = fontOf("Gotham", Enum.FontWeight.Bold)
+local DISPLAY = Ui.TEKO
+local DISPLAY_SEMI = Ui.TEKO_SEMI
+local DISPLAY_MED = Ui.TEKO_MED
+local BODY = Ui.BARLOW
+local BODY_BOLD = Ui.BARLOW_SEMI
 
 -- ---------- Building blocks ----------
--- Everything is laid out in pitch units (1100 x 700) and scales with the screen.
+-- The match is drawn in pitch units (1100 x 700) and scales with the screen.
 -- Pixel sizes (text, outlines) are kept in lists and updated when the screen size changes.
 local scaledText: { { any } } = {}
 local scaledStroke: { { any } } = {}
@@ -978,7 +1513,7 @@ local function stroke(o: Instance, color: Color3, thickness: number, transparenc
 	return s
 end
 
--- A frame placed in pitch units inside a parent that is W x H units (or dw x dh for panels)
+-- A frame placed in pitch units inside a parent that is W x H units (or dw x dh)
 local function box(parent: Instance, x: number, y: number, w: number, h: number, color: Color3?, transparency: number?, dw: number?, dh: number?): Frame
 	local pw, ph = dw or W, dh or H
 	return new("Frame", {
@@ -1027,11 +1562,19 @@ end)
 local gui = new("ScreenGui", { Name = "SchoolSoccer", IgnoreGuiInset = true, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, nil)
 pcall(function() gui.ScreenInsets = Enum.ScreenInsets.None end)
 
+-- body background: radial-gradient(ellipse at 50% -10%, #24563a, transparent 60%) over the stand green
 local backdrop = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.stand, BorderSizePixel = 0 }, gui)
-new("UIGradient", {
-	Rotation = 90,
-	Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromHex("#24563a")), ColorSequenceKeypoint.new(0.55, C.stand), ColorSequenceKeypoint.new(1, C.stand) }),
-}, backdrop)
+do
+	local steps = 10
+	for i = steps, 1, -1 do
+		local kk = i / steps
+		local e = new("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, -0.1), Size = UDim2.fromScale(1.3 * kk, 1.25 * kk),
+			BackgroundColor3 = Color3.fromHex("#24563a"):Lerp(C.stand, kk), BorderSizePixel = 0,
+		}, backdrop)
+		corner(e)
+	end
+end
 
 -- The match: the scoreboard on top, the pitch underneath (1100 x 780 units in all)
 local root = new("Frame", {
@@ -1040,7 +1583,7 @@ local root = new("Frame", {
 }, gui)
 new("UIAspectRatioConstraint", { AspectRatio = 1100 / 780 }, root)
 
-local hud = new("Frame", { Size = UDim2.fromScale(1, 70 / 780), BackgroundColor3 = Color3.fromHex("#0e1913"), BorderSizePixel = 0 }, root)
+local hud = new("Frame", { Size = UDim2.fromScale(1, 70 / 780), BackgroundColor3 = C.white, BorderSizePixel = 0 }, root) -- the gradient gives the colour
 corner(hud, UDim.new(0, 12))
 new("UIGradient", { Rotation = 90, Color = ColorSequence.new(Color3.fromHex("#0a120e"), Color3.fromHex("#121f18")) }, hud)
 local hudStroke = new("UIStroke", { Color = C.chalk, Transparency = LINE_T, Thickness = 1 }, hud)
@@ -1055,7 +1598,14 @@ corner(stage, UDim.new(0, 12))
 local function layer(z: number): Frame
 	return new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = z }, stage)
 end
-local Lpitch, Lintro, Lplayers, Lball, Lgoals, Lui, Ltop, Lpanels = layer(1), layer(2), layer(3), layer(4), layer(5), layer(6), layer(7), layer(8)
+local Lpitch, Lintro, Lplayers, Lball, Lgoals, Lui, Ltop = layer(1), layer(2), layer(3), layer(4), layer(5), layer(6), layer(7)
+
+-- Menus and screens are built in the browser's pixel sizes: stageRoot is the pitch (1100 x 700),
+-- screenRoot the whole screen. Their UIScale keeps everything in proportion with the pitch.
+local stageRoot = new("Frame", { Name = "Screens", Size = UDim2.fromOffset(W, H), BackgroundTransparency = 1, ZIndex = 8 }, stage)
+local stageScale = new("UIScale", {}, stageRoot)
+local screenRoot = new("Frame", { Name = "Menus", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), BackgroundTransparency = 1, ZIndex = 10 }, gui)
+local screenScale = new("UIScale", {}, screenRoot)
 
 -- ---------- The pitch ----------
 do
@@ -1272,91 +1822,318 @@ corner(pauseBtn, UDim.new(0, 10))
 new("UIStroke", { Color = C.chalk, Transparency = LINE_T, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, pauseBtn)
 table.insert(scaledText, { pauseBtn, 16 })
 
--- ---------- Panels (menu, pause, full time) ----------
-local overlay = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.black, BackgroundTransparency = 0.55, BorderSizePixel = 0 }, Lpanels)
+-- ---------- Pitch toast (online messages, like "Player left") ----------
+local pitchToast = new("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.fromOffset(F.cx, F.y + 14), Size = UDim2.fromOffset(0, 40),
+	AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = Color3.fromHex("#08100c"), BackgroundTransparency = 0.18,
+	BorderSizePixel = 0, Visible = false, ZIndex = 2,
+}, stageRoot)
+Ui.corner(pitchToast, 10)
+Ui.pad(pitchToast, 0, 18)
+local pitchToastText = Ui.text(pitchToast, "", Ui.BARLOW_SEMI, 22, C.white, { Size = UDim2.fromOffset(0, 40), AutomaticSize = Enum.AutomaticSize.X })
+local pitchToastUntil = 0
+local function showToast(text: string)
+	pitchToastText.Text = text
+	pitchToastUntil = os.clock() + 3.5
+end
 
-local function panel(dh: number): Frame
+-- ---------- Panels ----------
+local PANEL_W = 440
+local IN_W = PANEL_W - 56
+
+-- The dim layer behind panels on the pitch, and over the whole screen for the main menu
+local stageOverlay = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromHex("#060e0a"), BackgroundTransparency = 0.45, BorderSizePixel = 0, Visible = false, ZIndex = 3 }, stageRoot)
+local menuOverlay = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromHex("#060e0a"), BackgroundTransparency = 0.45, BorderSizePixel = 0, Visible = false }, screenRoot)
+-- Clicks on the dim layer don't reach the pitch
+new("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, stageOverlay)
+new("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, menuOverlay)
+
+local function vpanel(parent: Instance, name: string): Frame
 	local p = new("Frame", {
-		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(440 / W, dh / H),
-		BackgroundColor3 = Color3.fromHex("#0c1a13"), BackgroundTransparency = 0.08, BorderSizePixel = 0, Visible = false,
-	}, overlay)
-	corner(p, UDim.new(0, 14))
-	new("UIStroke", { Color = C.chalk, Transparency = LINE_T }, p)
+		Name = name, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(PANEL_W, 100),
+		BackgroundColor3 = C.stand, BackgroundTransparency = 0.08, BorderSizePixel = 0, Visible = false,
+	}, parent)
+	Ui.corner(p, 14)
+	Ui.border(p)
 	return p
 end
 
-local function button(parent: Frame, text: string, x: number, y: number, w: number, h: number, dh: number, primary: boolean?): TextButton
-	local b = new("TextButton", {
-		Position = UDim2.fromScale(x / 440, y / dh), Size = UDim2.fromScale(w / 440, h / dh),
-		BackgroundColor3 = if primary then C.led else C.stand2, Text = text,
-		FontFace = if primary then DISPLAY else BODY_BOLD, TextColor3 = if primary then Color3.fromHex("#1a1600") else C.chalk,
-		TextSize = (if primary then 26 else 16) * k, AutoButtonColor = true,
-	}, parent)
-	corner(b, UDim.new(0, 10))
-	if not primary then new("UIStroke", { Color = C.chalk, Transparency = LINE_T, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, b) end
-	table.insert(scaledText, { b, if primary then 26 else 16 })
-	return b
+local function heading(p: Frame, text: string, size: number): TextLabel
+	return Ui.text(p, text, Ui.TEKO, size, C.chalk, { Size = UDim2.fromOffset(IN_W, size + 2), TextXAlignment = Enum.TextXAlignment.Center })
 end
 
-local function heading(parent: Frame, text: string, size: number, y: number, h: number, dh: number, color: Color3?): TextLabel
-	return label(parent, text, size, DISPLAY, color or C.chalk, { Position = UDim2.fromScale(0, y / dh), Size = UDim2.fromScale(1, h / dh) })
+local function place(o: GuiObject, y: number, h: number?)
+	o.Position = UDim2.fromOffset(28, y)
+	if h then o.Size = UDim2.fromOffset(IN_W, h) end
 end
 
--- Main menu
-local MENU_H = 470
-local menuPanel = panel(MENU_H)
-heading(menuPanel, "School Soccer", 52, 22, 60, MENU_H)
+local function line(p: Frame): Frame
+	return Ui.frame(p, 28, 0, IN_W, 1, C.chalk, LINE_T)
+end
+
+-- A dashed yellow box with a game code (style.css .hostbox)
+local function codeBox(p: Frame, title: string, withCancel: boolean)
+	local hb = new("Frame", { Size = UDim2.fromOffset(IN_W, 56), BackgroundColor3 = Ui.C.input, BorderSizePixel = 0 }, p)
+	Ui.corner(hb, 10)
+	Ui.dashed(hb, IN_W, 56, C.led, 10)
+	local bw = 64
+	local right = 10
+	local cancel = nil
+	if withCancel then
+		cancel = Ui.button(hb, "Cancel", "default", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -right, 0.5, 0), Size = UDim2.fromOffset(74, 40), TextSize = 14 })
+		right += 74 + 8
+	end
+	local copy = Ui.button(hb, "Copy", "default", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -right, 0.5, 0), Size = UDim2.fromOffset(bw, 40), TextSize = 14 })
+	right += bw + 8
+	Ui.text(hb, title, Ui.BARLOW, 14, C.muted, { Position = UDim2.fromOffset(10, 0), Size = UDim2.fromOffset(80, 56) })
+	-- The code can be selected and copied (Roblox can't put text on your clipboard itself)
+	local code = new("TextBox", {
+		Position = UDim2.fromOffset(90, 0), Size = UDim2.new(1, -90 - right, 1, 0), BackgroundTransparency = 1, Text = "-----",
+		FontFace = Ui.TEKO, TextSize = 34, TextColor3 = C.led, TextEditable = false, ClearTextOnFocus = false,
+		TextXAlignment = Enum.TextXAlignment.Center,
+	}, hb)
+	Ui.onClick(copy, function()
+		code:CaptureFocus()
+		pcall(function()
+			code.SelectionStart = 1
+			code.CursorPosition = #code.Text + 1
+		end)
+		copy.Text = "Ctrl+C"
+		task.delay(1.6, function() copy.Text = "Copy" end)
+	end)
+	return hb, code, cancel
+end
+
+local function spaced(s: string): string
+	local out = {}
+	for ch in string.gmatch(s, ".") do table.insert(out, ch) end
+	return table.concat(out, " ")
+end
+
+-- ---------- Main menu ----------
+local menuPanel = vpanel(screenRoot, "MenuPanel")
+local menuTitle = heading(menuPanel, "School Soccer", 52)
+local diffRow = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(IN_W, 44) }, menuPanel)
 local diffButtons = {}
 for i, d in { "easy", "normal", "hard" } do
-	local b = button(menuPanel, d:sub(1, 1):upper() .. d:sub(2), 28 + (i - 1) * 133, 98, 125, 44, MENU_H)
-	b.Name = d
+	local b = Ui.button(diffRow, string.upper(string.sub(d, 1, 1)) .. string.sub(d, 2), "default", {
+		Position = UDim2.fromOffset((i - 1) * ((IN_W - 16) / 3 + 8), 0), Size = UDim2.fromOffset((IN_W - 16) / 3, 44), Name = d,
+	})
 	diffButtons[d] = b
 end
-local startBtn = button(menuPanel, "Kick off", 28, 158, 384, 52, MENU_H, true)
-local controls = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromScale(28 / 440, 236 / MENU_H), Size = UDim2.fromScale(384 / 440, 210 / MENU_H) }, menuPanel)
-box(menuPanel, 28, 226, 384, 1, C.chalk, LINE_T, 440, MENU_H)
+local startBtn = Ui.button(menuPanel, "Kick off", "primary", { Size = UDim2.fromOffset(IN_W, 52) })
+
+-- My Club and Market buttons: a big title, and for My Club your points and team rating
+local function clubButton(title: string, sub: boolean): (TextButton, TextLabel?)
+	local b = Ui.button(menuPanel, "", "default", { Size = UDim2.fromOffset(IN_W, if sub then 60 else 44) })
+	Ui.text(b, title, Ui.TEKO, 22, C.chalk, {
+		Position = UDim2.fromOffset(0, if sub then 8 else 0), Size = UDim2.fromOffset(IN_W, if sub then 24 else 44),
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+	local small = nil
+	if sub then
+		small = Ui.text(b, "", Ui.BARLOW, 13, C.muted, { Position = UDim2.fromOffset(0, 34), Size = UDim2.fromOffset(IN_W, 18), TextXAlignment = Enum.TextXAlignment.Center })
+	end
+	return b, small
+end
+local clubBtn, clubBtnSub = clubButton("My Club", true)
+local marketBtn = clubButton("Market", false)
+
+-- Online play
+local onlineLine = line(menuPanel)
+local onlineLabel = Ui.text(menuPanel, "Play online with friends", Ui.BARLOW_SEMI, 14, C.muted, { Size = UDim2.fromOffset(IN_W, 21) })
+local hostRow = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(IN_W, 44) }, menuPanel)
+local hostBtn = Ui.button(hostRow, "Host 1v1", "default", { Size = UDim2.fromOffset((IN_W - 8) / 2, 44) })
+local host2Btn = Ui.button(hostRow, "Host 2v2", "default", { Position = UDim2.fromOffset((IN_W - 8) / 2 + 8, 0), Size = UDim2.fromOffset((IN_W - 8) / 2, 44) })
+local hostBox, hostCode, cancelHostBtn = codeBox(menuPanel, "Your code", true)
+local joinRow = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(IN_W, 44) }, menuPanel)
+local codeInput = new("TextBox", {
+	Size = UDim2.new(1, -78, 1, 0), BackgroundColor3 = Ui.C.input, BorderSizePixel = 0, Text = "", PlaceholderText = "Friend's code",
+	PlaceholderColor3 = C.muted, FontFace = Ui.BARLOW, TextSize = 16, TextColor3 = C.chalk, ClearTextOnFocus = false,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, joinRow)
+Ui.corner(codeInput, 10)
+local codeStroke = Ui.border(codeInput)
+Ui.pad(codeInput, 0, 12)
+local joinBtn = Ui.button(joinRow, "Join", "default", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(70, 44) })
+local netStatus = Ui.text(menuPanel, "", Ui.BARLOW, 14, C.muted, { Size = UDim2.fromOffset(IN_W, 21), TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top })
+
+-- Controls, in two columns
+local controlsLine = line(menuPanel)
+local controls = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(IN_W, 100) }, menuPanel)
 local CONTROLS = {
-	{ "WASD / Arrows", "Move" }, { "Shift", "Sprint" }, { "Space", "Hold to charge, release to shoot" },
-	{ "E", "Pass" }, { "Q", "Switch player" }, { "P", "Pause" },
+	{ { "WASD", "/", "Arrows" }, "Move" }, { { "Shift" }, "Sprint" },
+	{ { "Space" }, "Hold to charge, release to shoot" }, { { "E" }, "Pass" },
+	{ { "Q" }, "Switch player" }, { { "P" }, "Pause" },
 }
-for i, c in CONTROLS do
-	local row = box(controls, 0, (i - 1) * 34, 384, 30, nil, nil, 384, 210)
-	local chip = label(row, c[1], 13, BODY_BOLD, C.chalk, { Size = UDim2.fromScale(120 / 384, 1), BackgroundTransparency = 0, BackgroundColor3 = C.stand2 })
-	corner(chip, UDim.new(0, 6))
-	new("UIStroke", { Color = C.chalk, Transparency = LINE_T, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, chip)
-	label(row, c[2], 14, BODY, C.muted, { Position = UDim2.fromScale(134 / 384, 0), Size = UDim2.fromScale(250 / 384, 1), TextXAlignment = Enum.TextXAlignment.Left })
+do
+	local colW = (IN_W - 12) / 2
+	local rowY = 0
+	for i, item in CONTROLS do
+		local col = (i - 1) % 2
+		local cell = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(col * (colW + 12), rowY), Size = UDim2.fromOffset(colW, 24), AutomaticSize = Enum.AutomaticSize.Y }, controls)
+		new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Wraps = true, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder, VerticalAlignment = Enum.VerticalAlignment.Center }, cell)
+		local order = 0
+		for _, key in item[1] do
+			order += 1
+			if key == "/" then
+				Ui.text(cell, "/", Ui.BARLOW, 14, C.muted, { Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = order })
+			else
+				local chip = Ui.text(cell, key, Ui.BARLOW_SEMI, 13, C.chalk, {
+					Size = UDim2.fromOffset(0, 22), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = order,
+					BackgroundTransparency = 0, BackgroundColor3 = Ui.C.kbd, TextXAlignment = Enum.TextXAlignment.Center,
+				})
+				Ui.corner(chip, 5)
+				Ui.border(chip)
+				Ui.pad(chip, 0, 6)
+				new("UISizeConstraint", { MinSize = Vector2.new(24, 22) }, chip)
+			end
+		end
+		-- The words flow on like text, wrapping under the keys if they need to
+		for _, word in string.split(item[2], " ") do
+			order += 1
+			Ui.text(cell, word, Ui.BARLOW, 14, C.muted, { Size = UDim2.fromOffset(0, 24), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = order })
+		end
+		if col == 1 then rowY += (if i == 4 then 48 else 24) + 6 end
+	end
+	controls.Size = UDim2.fromOffset(IN_W, rowY - 6)
 end
 
--- Paused
-local PAUSE_H = 230
-local pausePanel = panel(PAUSE_H)
-heading(pausePanel, "Paused", 46, 22, 56, PAUSE_H)
-local resumeBtn = button(pausePanel, "Resume", 28, 92, 384, 52, PAUSE_H, true)
-local quitBtn = button(pausePanel, "Quit to menu", 28, 156, 384, 44, PAUSE_H)
+local hosting1v1 = false
+local function layoutMenu()
+	local y = 26
+	place(menuTitle, y); y += 55 + 16
+	place(diffRow, y); y += 44 + 6 + 10
+	place(startBtn, y); y += 52 + 10
+	place(clubBtn, y); y += 60 + 4
+	place(marketBtn, y); y += 44 + 4 + 14
+	onlineLine.Position = UDim2.fromOffset(28, y); y += 14
+	place(onlineLabel, y); y += 21 + 8
+	place(hostRow, y); y += 44 + 8
+	hostBox.Visible = hosting1v1
+	joinRow.Visible = not hosting1v1
+	if hosting1v1 then
+		place(hostBox, y); y += 56 + 8
+	else
+		place(joinRow, y); y += 44 + 8
+	end
+	place(netStatus, y)
+	local statusH = if #netStatus.Text > 52 then 40 else 21
+	netStatus.Size = UDim2.fromOffset(IN_W, statusH)
+	y += statusH + 16
+	controlsLine.Position = UDim2.fromOffset(28, y); y += 14
+	place(controls, y); y += controls.Size.Y.Offset
+	menuPanel.Size = UDim2.fromOffset(PANEL_W, y + 26)
+end
 
--- Full time
-local OVER_H = 290
-local overPanel = panel(OVER_H)
-local resultTitle = heading(overPanel, "Full time", 46, 22, 56, OVER_H)
-local resultScore = heading(overPanel, "0 : 0", 40, 80, 46, OVER_H, C.led)
-local againBtn = button(overPanel, "Play again", 28, 150, 384, 52, OVER_H, true)
-local menuBtn = button(overPanel, "Menu", 28, 214, 384, 44, OVER_H)
+local function netMsg(text: string, bad: boolean?)
+	netStatus.Text = text
+	netStatus.TextColor3 = if bad then Ui.C.bad else C.muted
+	layoutMenu()
+end
+
+-- ---------- 2v2 lobby ----------
+local lobbyPanel = vpanel(stageRoot, "LobbyPanel")
+lobbyPanel.ZIndex = 4
+local lobbyTitle = heading(lobbyPanel, "2v2 lobby", 46)
+place(lobbyTitle, 26)
+local lobbyBox, lobbyCode = codeBox(lobbyPanel, "Game code", false)
+place(lobbyBox, 26 + 48 + 6 + 8)
+local teamCols = {}
+for i, title in { "Your team", "Opponents" } do
+	local colW = (IN_W - 10) / 2
+	local col = new("Frame", { Position = UDim2.fromOffset(28 + (i - 1) * (colW + 10), 158), Size = UDim2.fromOffset(colW, 94), BackgroundColor3 = Ui.C.input, BorderSizePixel = 0, ClipsDescendants = false }, lobbyPanel)
+	Ui.corner(col, 10)
+	Ui.border(col)
+	local top = new("Frame", { Size = UDim2.fromOffset(colW, 10), BackgroundColor3 = C.home, BorderSizePixel = 0 }, col)
+	Ui.corner(top, 10)
+	local topFill = new("Frame", { Position = UDim2.fromOffset(0, 4), Size = UDim2.fromOffset(colW, 6), BackgroundColor3 = Ui.C.input, BorderSizePixel = 0 }, col)
+	Ui.text(col, title, Ui.TEKO_SEMI, 24, C.chalk, { Position = UDim2.fromOffset(12, 12), Size = UDim2.fromOffset(colW - 24, 26) })
+	local rows = {}
+	for r = 1, 2 do
+		rows[r] = Ui.text(col, "Computer", Ui.BARLOW_SEMI, 15, C.chalk, { Position = UDim2.fromOffset(12, 44 + (r - 1) * 22), Size = UDim2.fromOffset(colW - 24, 20), TextTruncate = Enum.TextTruncate.AtEnd })
+	end
+	teamCols[i] = { top = top, fill = topFill, rows = rows }
+end
+local lobbyNote = Ui.text(lobbyPanel, "", Ui.BARLOW, 14, C.muted, { Size = UDim2.fromOffset(IN_W, 21), TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true })
+place(lobbyNote, 264)
+local lobbyStart = Ui.button(lobbyPanel, "Start match", "primary", { Size = UDim2.fromOffset(IN_W, 52) })
+local lobbyRow = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(IN_W, 44) }, lobbyPanel)
+local lobbySwitch = Ui.button(lobbyRow, "Switch team", "default", { Size = UDim2.fromOffset((IN_W - 8) / 2, 44) })
+local lobbyLeave = Ui.button(lobbyRow, "Leave", "default", { Position = UDim2.fromOffset((IN_W - 8) / 2 + 8, 0), Size = UDim2.fromOffset((IN_W - 8) / 2, 44) })
+
+-- ---------- Paused ----------
+local pausePanel = vpanel(stageRoot, "PausePanel")
+pausePanel.ZIndex = 4
+place(heading(pausePanel, "Paused", 46), 26)
+local resumeBtn = Ui.button(pausePanel, "Resume", "primary", { Size = UDim2.fromOffset(IN_W, 52) })
+place(resumeBtn, 26 + 54 + 10)
+local quitBtn = Ui.button(pausePanel, "Quit to menu", "default", { Size = UDim2.fromOffset(IN_W, 44) })
+place(quitBtn, 26 + 54 + 10 + 52 + 10)
+pausePanel.Size = UDim2.fromOffset(PANEL_W, 26 + 54 + 10 + 52 + 10 + 44 + 26)
+
+-- ---------- Full time ----------
+local overPanel = vpanel(stageRoot, "OverPanel")
+overPanel.ZIndex = 4
+local resultTitle = heading(overPanel, "Full time", 46)
+place(resultTitle, 26)
+local resultScore = Ui.text(overPanel, "0 : 0", Ui.TEKO, 40, C.led, { Size = UDim2.fromOffset(IN_W, 40), TextXAlignment = Enum.TextXAlignment.Center })
+place(resultScore, 26 + 54)
+local rewardLine = Ui.text(overPanel, "", Ui.BARLOW_SEMI, 16, C.led, { Size = UDim2.fromOffset(IN_W, 44), TextXAlignment = Enum.TextXAlignment.Center, TextWrapped = true, Visible = false })
+local againBtn = Ui.button(overPanel, "Play again", "primary", { Size = UDim2.fromOffset(IN_W, 52) })
+local menuBtn = Ui.button(overPanel, "Menu", "default", { Size = UDim2.fromOffset(IN_W, 44) })
+
+local function layoutOver()
+	local y = 26 + 54 + 40 + 18
+	if rewardLine.Visible then
+		local h = if #rewardLine.Text > 46 then 44 else 22
+		rewardLine.Size = UDim2.fromOffset(IN_W, h)
+		place(rewardLine, y - 8)
+		y += -8 + h + 14
+	end
+	place(againBtn, y + 10); y += 10 + 52 + 10
+	place(menuBtn, y); y += 44
+	overPanel.Size = UDim2.fromOffset(PANEL_W, y + 26)
+end
+layoutOver()
+layoutMenu()
+
+-- ---------- My Club, Market and packs ----------
+local showPanel -- set below
+local function closeClub() showPanel("menu") end
+PackScene.init(stageRoot)
+ClubScreen.init(stageRoot, closeClub, PackScene)
+MarketScreen.init(stageRoot, closeClub)
+for _, name in { "ClubPanel", "MarketPanel" } do
+	local p = stageRoot:FindFirstChild(name)
+	if p then p.ZIndex = 4 end
+end
+Ui.initToast(screenRoot)
+
+local function refreshMenu()
+	if Club.ready() then
+		clubBtnSub.Text = `{Core.fmt(Club.pts())} pts · Team OVR {Club.teamOvr()}`
+	end
+end
+Club.onChange(refreshMenu)
 
 -- ---------- Touch controls ----------
 local touchUI = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 9, Visible = false }, stage)
-local stick = blob(touchUI, 120, H - 120, 80, 80, C.white, 0.88)
-stroke(stick, C.white, 2, 0.6)
-local knob = blob(stick, 80, 80, 30, 30, C.white, 0.55, 160, 160)
-local function touchButton(text: string, x: number, y: number, r: number): Frame
-	local b = blob(touchUI, x, y, r, r, Color3.fromHex("#0c1a13"), 0.35)
-	stroke(b, C.white, 2, 0.5)
-	label(b, text, 16, BODY_BOLD, C.chalk)
+local stick = blob(touchUI, 120, H - 120, 60, 60, C.white, 0.93)
+stroke(stick, C.chalk, 2, LINE_T)
+local knob = blob(stick, 60, 60, 26, 26, C.white, 0.65, 120, 120)
+local function touchButton(text: string, x: number, y: number, big: boolean?): Frame
+	local b = box(touchUI, x, y, 76, 52, if big then C.led else C.stand2, 0)
+	corner(b, UDim.new(0, 10))
+	if not big then stroke(b, C.chalk, 1, LINE_T) end
+	label(b, text, 15, BODY_BOLD, if big then Color3.fromHex("#1a1600") else C.chalk)
 	return b
 end
-local tShoot = touchButton("Shoot", W - 90, H - 120, 52)
-local tPass = touchButton("Pass", W - 200, H - 70, 40)
-local tSwitch = touchButton("Switch", W - 200, H - 170, 36)
-local tSprint = touchButton("Sprint", W - 90, H - 240, 36)
+-- Two columns of buttons, like the browser's touch pad: Switch, Sprint / Pass, Shoot
+local tSwitch = touchButton("Switch", W - 20 - 76 - 8 - 76, H - 20 - 52 - 8 - 52)
+local tSprint = touchButton("Sprint", W - 20 - 76, H - 20 - 52 - 8 - 52)
+local tPass = touchButton("Pass", W - 20 - 76 - 8 - 76, H - 20 - 52)
+local tShoot = touchButton("Shoot", W - 20 - 76, H - 20 - 52, true)
 
 -- ---------- Screen size ----------
 local function rescale()
@@ -1371,31 +2148,74 @@ local function rescale()
 	captionPad.PaddingLeft = UDim.new(0, 20 * k)
 	captionPad.PaddingRight = UDim.new(0, 20 * k)
 	replayGap.PaddingLeft = UDim.new(0, 18 * k)
+	stageScale.Scale = k
+	-- The main menu can use the screen's whole height, so it's never cut off on a short screen
+	local screen = gui.AbsoluteSize
+	local menuK = math.min(k, screen.Y * 0.96 / math.max(1, menuPanel.Size.Y.Offset))
+	if screen.X > 0 and screen.Y > 0 then
+		screenScale.Scale = menuK
+		screenRoot.Size = UDim2.fromOffset(screen.X / menuK, screen.Y / menuK)
+	end
 end
 stage:GetPropertyChangedSignal("AbsoluteSize"):Connect(rescale)
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(rescale)
 
--- ---------- Input ----------
+-- ---------- State ----------
 local keys: { [string]: boolean } = {}
 local charging, charge = false, 0
 local localEv = { shoot = false, shootCharge = 0, pass = false, switch = false }
 local touchVec = Vector2.zero
 local padVec = Vector2.zero
 local difficulty = "normal"
+local localTeam = "home"
+local room = nil -- online: { role = "host" | "guest", size = 2 | 4, code, people = {} }
+local inSeq = 0
+local lastReward = nil
 
 local function isDemo(): boolean
 	return match.mode == "demo"
 end
+local function isOnline(): boolean
+	return match.mode == "guest"
+end
+-- Kit colours as drawn on this screen: your own team is always blue on your screen
+local function kit(team: string)
+	return Sim.TEAMS[if localTeam == "away" then Sim.other(team) else team]
+end
 
-local showPanel -- set below
+local function teamName(team: string): string
+	if match.mode == "single" then return if team == "home" then Club.name() else "Computer" end
+	if not isOnline() then return if team == "home" then "Home" else "Away" end
+	if room and room.size == 4 then return if team == localTeam then "Your team" else "Opponents" end
+	return if team == localTeam then "You" else "Friend"
+end
+
+local function kickoffName(): string
+	local ours = match.kickoffTeam == localTeam
+	if not isOnline() then return `{kit(match.kickoffTeam).label} kicks off` end
+	if room and room.size == 4 then return if ours then "Your team kicks off" else "Opponents kick off" end
+	return if ours then "You kick off" else "Your friend kicks off"
+end
+
 local togglePause
 
 local function requestSkip()
-	match:requestSkip()
+	if isOnline() then
+		Room:FireServer({ t = "skip" })
+	else
+		match:requestSkip()
+	end
+end
+
+-- ---------- Input ----------
+local function anyPanelOpen(): boolean
+	return menuPanel.Visible or ClubScreen.isOpen() or MarketScreen.isOpen() or PackScene.isOpen() or lobbyPanel.Visible
 end
 
 local function press(code: string)
 	if keys[code] then return end
 	keys[code] = true
+	if anyPanelOpen() then return end
 	if not isDemo() and (code == "Space" or code == "Return") and (match.state == "intro" or match:replaying()) then
 		requestSkip()
 		return
@@ -1408,9 +2228,6 @@ local function press(code: string)
 		localEv.switch = true
 	elseif code == "P" then
 		togglePause()
-	elseif code == "Return" and isDemo() and menuPanel.Visible then
-		showPanel(nil)
-		match:startMatch(difficulty)
 	end
 end
 
@@ -1475,7 +2292,7 @@ end)
 -- Tap or click the pitch to skip the intro or a replay
 stage.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-		if not isDemo() and (match.state == "intro" or match:replaying()) then requestSkip() end
+		if not isDemo() and not anyPanelOpen() and (match.state == "intro" or match:replaying()) then requestSkip() end
 	end
 end)
 
@@ -1519,12 +2336,19 @@ bindHold(tPass, "E")
 bindHold(tSwitch, "Q")
 bindHold(tSprint, "Sprint")
 
--- ---------- Menus ----------
+-- ---------- Panels ----------
 function showPanel(name: string?)
 	menuPanel.Visible = name == "menu"
+	menuOverlay.Visible = name == "menu"
 	pausePanel.Visible = name == "pause"
 	overPanel.Visible = name == "over"
-	overlay.Visible = name ~= nil
+	lobbyPanel.Visible = name == "lobby"
+	if name == "club" then ClubScreen.open() else ClubScreen.close() end
+	if name == "market" then MarketScreen.open() else MarketScreen.close() end
+	stageOverlay.Visible = name ~= nil and name ~= "menu"
+	if name == "menu" then refreshMenu() end
+	for key in keys do keys[key] = false end
+	charging = false
 end
 
 function togglePause()
@@ -1537,47 +2361,296 @@ end
 
 local function setDifficulty(d: string)
 	difficulty = d
-	for name, b in diffButtons do
-		b.BackgroundColor3 = if name == d then C.home else C.stand2
-	end
+	for name, b in diffButtons do Ui.setActive(b, name == d) end
 end
 for name, b in diffButtons do
-	b.Activated:Connect(function() setDifficulty(name) end)
+	Ui.onClick(b, function() setDifficulty(name) end)
 end
 setDifficulty("normal")
 
-local function teamName(team: string): string
-	if match.mode == "single" then return if team == "home" then "My Club" else "Computer" end
-	return if team == "home" then "Home" else "Away"
+local function setTeamNames()
+	homeName.Text = string.upper(teamName("home"))
+	awayName.Text = string.upper(teamName("away"))
 end
 
-local function startMatch()
-	showPanel(nil)
+-- ---------- Online ----------
+local hostButtons = { [2] = hostBtn, [4] = host2Btn }
+local function setHostBusy(size: number?)
+	for s, b in hostButtons do
+		b.Text = if s == size then "Creating…" else (if s == 2 then "Host 1v1" else "Host 2v2")
+		Ui.setDisabled(b, size ~= nil)
+	end
+end
+
+local function leaveOnline(tell: boolean?)
+	if room and tell ~= false then Room:FireServer({ t = "leave" }) end
+	room = nil
+	hosting1v1 = false
+	setHostBusy(nil)
+	layoutMenu()
+end
+
+local function nameOf(h): string
+	return if h.sid == match.mySid then "You" else (h.name or `Player {h.sid + 1}`)
+end
+
+local function teamCount(team: string): number
+	local n = 0
+	for _, h in (room and room.people or {}) do
+		if h.team == team then n += 1 end
+	end
+	return n
+end
+
+local function renderLobby()
+	if not room then return end
+	local me = nil
+	for _, h in room.people or {} do
+		if h.sid == match.mySid then me = h end
+	end
+	localTeam = if me then me.team else "home"
+	lobbyCode.Text = spaced(room.code or "-----")
+	for i, team in { localTeam, Sim.other(localTeam) } do
+		local list = {}
+		for _, h in room.people or {} do
+			if h.team == team then table.insert(list, h) end
+		end
+		table.sort(list, function(a, b) return a.sid < b.sid end)
+		local col = teamCols[i]
+		col.top.BackgroundColor3 = kit(team).color
+		for r = 1, 2 do
+			local h = list[r]
+			local row = col.rows[r]
+			row.Text = if h then nameOf(h) else "Computer"
+			row.TextColor3 = if h then (if h.sid == match.mySid then C.led else C.chalk) else C.muted
+			row.FontFace = if h then Ui.BARLOW_SEMI else Font.new(Ui.BARLOW.Family, Enum.FontWeight.Regular, Enum.FontStyle.Italic)
+		end
+	end
+	local isHost = room.role == "host"
+	local guests = #(room.people or {}) - 1
+	lobbyStart.Visible = isHost
+	Ui.setDisabled(lobbyStart, guests <= 0)
+	Ui.setDisabled(lobbySwitch, teamCount(Sim.other(localTeam)) >= 2)
+	lobbyNote.Text = if isHost then (if guests > 0 then "Start when everyone is in. Empty spots are played by the computer." else "Send the code to up to three friends.")
+		else "Waiting for the host to start the match…"
+	-- A long note takes two lines, as it wraps in the browser
+	local noteH = if #lobbyNote.Text > 50 then 42 else 21
+	lobbyNote.Size = UDim2.fromOffset(IN_W, noteH)
+	local y = 264 + noteH + 2
+	if isHost then
+		place(lobbyStart, y + 10); y += 10 + 52 + 10
+	end
+	place(lobbyRow, y + 8); y += 8 + 44
+	lobbyPanel.Size = UDim2.fromOffset(PANEL_W, y + 26)
+end
+
+local function startGuest(m)
+	match.mode = "guest"
+	match.paused = false
+	match.mySid = m.sid
+	match.people = {}
+	match.history = {}
+	inSeq = 0
 	charging = false; charge = 0
-	match:startMatch(difficulty)
-	homeName.Text = teamName("home"):upper()
-	awayName.Text = teamName("away"):upper()
+	localEv.shoot, localEv.pass, localEv.switch = false, false, false
+	localTeam = if m.team == "away" then "away" else "home"
+	room = room or { role = if m.sid == 0 then "host" else "guest", size = m.size, code = "" }
+	room.size = m.size
+	room.playing = true
+	hosting1v1 = false
+	match:setupTeams(nil, nil)
+	match.score = { home = 0, away = 0 }
+	match.timeLeft = 180
+	match:startIntro()
+	showPanel(nil)
+	setTeamNames()
 end
 
 local function enterMenu()
 	match:enterDemo()
+	localTeam = "home"
 	charging = false
+	lastReward = nil
 	showPanel("menu")
+	setTeamNames()
 end
 
-startBtn.Activated:Connect(startMatch)
-againBtn.Activated:Connect(startMatch)
-resumeBtn.Activated:Connect(togglePause)
-quitBtn.Activated:Connect(enterMenu)
-menuBtn.Activated:Connect(enterMenu)
-pauseBtn.Activated:Connect(togglePause)
+Room.OnClientEvent:Connect(function(m)
+	if type(m) ~= "table" then return end
+	local t = m.t
+	if t == "hosted" then
+		setHostBusy(nil)
+		room = { role = "host", size = m.size, code = m.code, people = { { sid = 0, team = "home", name = player.DisplayName } } }
+		match.mySid = 0
+		if m.size == 2 then
+			hosting1v1 = true
+			hostCode.Text = spaced(m.code)
+			netMsg("Send this code to your friend. Waiting for them to join…")
+		else
+			netMsg("")
+			renderLobby()
+			showPanel("lobby")
+		end
+	elseif t == "welcome" then
+		netMsg("")
+		room = { role = "guest", size = m.size, code = m.code, people = {} }
+		match.mySid = m.sid
+	elseif t == "lobby" then
+		if not room then return end
+		room.people = m.people
+		room.code = m.code
+		if not room.playing then
+			renderLobby()
+			showPanel("lobby")
+		end
+	elseif t == "start" then
+		startGuest(m)
+	elseif t == "note" then
+		showToast(tostring(m.text or ""))
+	elseif t == "closed" then
+		leaveOnline(false)
+		enterMenu()
+		netMsg(tostring(m.text or ""), true)
+	elseif t == "error" then
+		if room and not room.playing and room.role == "guest" then room = nil end
+		setHostBusy(nil)
+		netMsg(tostring(m.text or ""), true)
+	elseif t == "status" then
+		netMsg(tostring(m.text or ""))
+	end
+end)
 
 local function showResult()
-	local mine, theirs = match.score.home, match.score.away
+	local mine, theirs = match.score[localTeam], match.score[Sim.other(localTeam)]
 	resultTitle.Text = if mine > theirs then "You win!" elseif mine < theirs then "You lose" else "Draw"
 	resultScore.Text = `{match.score.home} : {match.score.away}`
+	againBtn.Text = "Play again"
+	Ui.setDisabled(againBtn, false)
+	rewardLine.Visible = match.mode == "single" and lastReward ~= nil
+	if rewardLine.Visible then
+		rewardLine.Text = `+{lastReward.gain} pts · {lastReward.total} pts in total`
+			.. (if lastReward.canBuy then " · You can open a pack in My Club!" else "")
+			.. (if lastReward.saved then "" else " (this place isn't saving them)")
+	end
+	layoutOver()
 	showPanel("over")
 end
+
+RoomSnap.OnClientEvent:Connect(function(b)
+	if not isOnline() then return end
+	local prev = match:applySnapshot(b)
+	if prev == nil then return end
+	local me = match:me()
+	if me and me.team ~= localTeam then
+		localTeam = me.team
+		setTeamNames()
+	end
+	if match.state ~= "over" and prev == "over" then showPanel(nil) end
+end)
+
+-- ---------- Starting and ending matches ----------
+local function startMatch()
+	leaveOnline()
+	netMsg("")
+	showPanel(nil)
+	charging = false; charge = 0
+	lastReward = nil
+	localTeam = "home"
+	-- Against the computer: your club, and a random formation for the computer every game
+	match:startMatch(difficulty, Club.lineup())
+	task.spawn(Club.request, "start")
+	setTeamNames()
+end
+
+local function finished()
+	charging = false
+	if match.mode == "single" then
+		lastReward = nil
+		showResult()
+		local home, away = match.score.home, match.score.away
+		task.spawn(function()
+			local out = Club.request("result", home, away)
+			if out and out.reward and overPanel.Visible then
+				lastReward = out.reward
+				showResult()
+			end
+		end)
+	else
+		showResult()
+	end
+end
+
+Ui.onClick(startBtn, startMatch)
+Ui.onClick(againBtn, function()
+	if isOnline() then
+		Room:FireServer({ t = "again" })
+		if room and room.role ~= "host" then
+			againBtn.Text = "Waiting for host…"
+			Ui.setDisabled(againBtn, true)
+		end
+	else
+		startMatch()
+	end
+end)
+Ui.onClick(resumeBtn, togglePause)
+Ui.onClick(quitBtn, enterMenu)
+Ui.onClick(menuBtn, function()
+	leaveOnline()
+	enterMenu()
+	netMsg("")
+end)
+pauseBtn.Activated:Connect(togglePause)
+Ui.onClick(clubBtn, function() showPanel("club") end)
+Ui.onClick(marketBtn, function() showPanel("market") end)
+
+Ui.onClick(hostBtn, function()
+	leaveOnline()
+	setHostBusy(2)
+	netMsg("Creating a game…")
+	Room:FireServer({ t = "host", size = 2 })
+end)
+Ui.onClick(host2Btn, function()
+	leaveOnline()
+	setHostBusy(4)
+	netMsg("Creating a game…")
+	Room:FireServer({ t = "host", size = 4 })
+end)
+Ui.onClick(cancelHostBtn, function()
+	leaveOnline()
+	enterMenu()
+	netMsg("")
+end)
+local function joinGame()
+	local code = string.sub(string.upper(string.gsub(codeInput.Text, "[^%w]", "")), 1, 5)
+	if #code < 5 then
+		netMsg("Enter the 5-character code your friend sent you.", true)
+		return
+	end
+	leaveOnline()
+	netMsg("Connecting…")
+	Room:FireServer({ t = "join", code = code })
+end
+Ui.onClick(joinBtn, joinGame)
+codeInput.FocusLost:Connect(function(enter)
+	codeStroke.Color = C.chalk; codeStroke.Transparency = LINE_T; codeStroke.Thickness = 1
+	if enter then joinGame() end
+end)
+codeInput.Focused:Connect(function() codeStroke.Color = C.led; codeStroke.Transparency = 0; codeStroke.Thickness = 3 end)
+-- The code: capitals, 5 characters, in the big scoreboard font once you start typing
+codeInput:GetPropertyChangedSignal("Text"):Connect(function()
+	local v = string.sub(string.upper(string.gsub(codeInput.Text, "[^%w]", "")), 1, 5)
+	if v ~= codeInput.Text then codeInput.Text = v end
+	codeInput.FontFace = if v == "" then Ui.BARLOW else Ui.TEKO
+	codeInput.TextSize = if v == "" then 16 else 22
+end)
+
+Ui.onClick(lobbySwitch, function() Room:FireServer({ t = "team" }) end)
+Ui.onClick(lobbyStart, function() Room:FireServer({ t = "start" }) end)
+Ui.onClick(lobbyLeave, function()
+	leaveOnline()
+	enterMenu()
+	netMsg("")
+end)
 
 -- ---------- Drawing each frame ----------
 local function captionAt(text: string, t0: number, t1: number, t: number): boolean
@@ -1600,6 +2673,7 @@ local function render(now: number)
 	local frame = if replaying then match:replayFrame() else nil
 	local mine = match:me()
 	local me = if mine and not demo then mine.p else nil
+	local eased = isOnline() and not replaying
 
 	-- Players
 	for i, p in match.players do
@@ -1607,23 +2681,30 @@ local function render(now: number)
 		if frame then
 			local f = frame.p[i]
 			x, y, face, anim = f[1], f[2], f[3], f[4]
+		elseif eased then
+			x += p.ox or 0
+			y += p.oy or 0
 		end
 		local s = sprites[i]
-		local T = Sim.TEAMS[p.team]
+		local T = kit(p.team)
 		local gk = p.role == "gk"
 		s.b.body.BackgroundColor3 = if gk then T.gk else T.color
 		s.b.edge.Color = if gk then T.gkDark else T.dark
 		s.b.head.BackgroundColor3 = Color3.fromHex(p.hair)
 		placeBody(s.b, x, y, face, math.sin(anim) * 7)
-		-- Yellow ring: you
-		local isMe = p == me
-		s.ring.Visible = isMe and y < H
-		if isMe then
-			local pulse = 1 + math.sin(now * 1000 / 160) * 0.08
+		-- Yellow ring: you. Light blue: a teammate. White: an opponent.
+		local h = match:controllerOf(p)
+		s.ring.Visible = h ~= nil and y < H and not frame
+		if h then
+			local isMe = h.sid == match.mySid
+			local mate = not isMe and h.team == localTeam
+			local pulse = if isMe then 1 + math.sin(now * 1000 / 160) * 0.08 else 1
 			local r = (PR + 7) * pulse
 			s.ring.Size = UDim2.fromScale(2 * r / W, 2 * r / H)
 			moveTo(s.ring, x, y)
-			s.ringStroke.Color = Color3.fromHex("#ffe066")
+			s.ringStroke.Color = if isMe then Color3.fromHex("#ffe066") elseif mate then Color3.fromHex("#8fd3ff") else C.white
+			s.ringStroke.Transparency = if isMe or mate then 0 else 0.15
+			s.ringStroke.Thickness = (if isMe then 3 else 2) * k
 		end
 	end
 
@@ -1633,6 +2714,9 @@ local function render(now: number)
 	if frame then
 		bx, by, spin = frame.b[1], frame.b[2], frame.b[3]
 		trail = frame.trail
+	elseif eased then
+		bx += match.ball.ox or 0
+		by += match.ball.oy or 0
 	end
 	for i = 1, 10 do
 		local d = trailDots[i]
@@ -1657,11 +2741,12 @@ local function render(now: number)
 	chargeBack.Visible = showUI and charging
 	stamBack.Visible = showUI and me.stamina < 0.999
 	if showUI then
-		moveTo(marker, me.x, me.y - PR - 13)
-		moveTo(chargeBack, me.x - 21, me.y - PR - 31)
+		local mx, my = me.x + (if eased then me.ox or 0 else 0), me.y + (if eased then me.oy or 0 else 0)
+		moveTo(marker, mx, my - PR - 13)
+		moveTo(chargeBack, mx - 21, my - PR - 31)
 		chargeFill.Size = UDim2.fromScale(40 * charge / 42, 6 / 8)
 		chargeFill.BackgroundColor3 = if charge < 0.5 then Color3.fromHex("#7ee081") elseif charge < 0.85 then C.led else Color3.fromHex("#ff6b4a")
-		moveTo(stamBack, me.x - 16, me.y + PR + 8)
+		moveTo(stamBack, mx - 16, my + PR + 8)
 		stamFill.Size = UDim2.fromScale(30 * me.stamina / 32, 3 / 5)
 		stamFill.BackgroundColor3 = if me.stamina > 0.25 then Color3.fromHex("#9be7ff") else Color3.fromHex("#ff8a7a")
 	end
@@ -1675,6 +2760,7 @@ local function render(now: number)
 	skipHint.Visible = intro
 	if intro then
 		local t = match:introT()
+		skipHint.Text = if room and room.role == "guest" then "Space or tap: skip intro" else "Space or tap to skip"
 		local rx, ry, walking = Sim.refPos(t)
 		local face = if t > INTRO.run then math.atan2(F.b - 24 - F.cy - 40, 170)
 			elseif t > INTRO.lineup and t < INTRO.toss then math.pi / 2 else -math.pi / 2
@@ -1686,7 +2772,7 @@ local function render(now: number)
 			local squash = if kk < 1 then math.abs(math.cos(kk * 28)) else 1
 			moveTo(coin, rx + 22, ry - 18 - lift)
 			coin.Size = UDim2.fromScale(18 / W, math.max(3, 18 * squash) / H)
-			coin.BackgroundColor3 = if kk >= 1 then Sim.TEAMS[match.kickoffTeam].color else Color3.fromHex("#f2c230")
+			coin.BackgroundColor3 = if kk >= 1 then kit(match.kickoffTeam).color else Color3.fromHex("#f2c230")
 		end
 		-- Camera flashes in the crowd, busiest while the teams line up
 		local busy = if t > INTRO.lineup - 1 and t < INTRO.toss + 0.5 then 0.45 else 0.12
@@ -1722,16 +2808,17 @@ local function render(now: number)
 			local a = clamp(math.min(kk / 0.4, (INTRO.toss + 0.4 - t) / 0.4), 0, 1)
 			titleCard.Visible = true
 			titleCard.Scale.Scale = 1 + math.max(0, 0.3 - kk) * 1.2
+			homeName.TextColor3 = kit("home").color
+			awayName.TextColor3 = kit("away").color
 			for _, l in { titleText, homeName, vsText, awayName } do
 				l.TextTransparency = 1 - a
 				local st = l:FindFirstChildOfClass("UIStroke")
 				if st then st.Transparency = 1 - 0.55 * a end
 			end
 		end
-		local kickName = `{Sim.TEAMS[match.kickoffTeam].label} kicks off · take your positions`
 		caption.Visible = captionAt("The teams walk out of the tunnel…", 0.4, INTRO.lineup - 0.2, t)
 			or captionAt("The referee tosses the coin…", INTRO.toss, INTRO.result, t)
-			or captionAt(kickName, INTRO.result, INTRO["end"] - 0.4, t)
+			or captionAt(`{kickoffName()} · take your positions`, INTRO.result, INTRO["end"] - 0.4, t)
 	end
 
 	-- Banners and the replay overlay
@@ -1749,79 +2836,1667 @@ local function render(now: number)
 		end
 	elseif state == "goal" and not demo and match.goalTeam then
 		local t = match:goalLength() - match.stateTimer
+		local big, ours = room ~= nil and room.size == 4, match.goalTeam == localTeam
 		bannerBox.Visible = true
 		bannerScale.Scale = 1 + math.max(0, 0.3 - t) * 1.5
 		bannerText.Text = "GOAL!"
-		bannerText.TextColor3 = Sim.TEAMS[match.goalTeam].color
+		bannerText.TextColor3 = kit(match.goalTeam).color
 		bannerText.TextTransparency = 0
-		bannerSub.Text = `{Sim.TEAMS[match.goalTeam].label} scores`
+		bannerSub.Text = if not isOnline() then `{kit(match.goalTeam).label} scores`
+			elseif big then (if ours then "Your team scores" else "Opponents score")
+			else (if ours then "You score" else "Your friend scores")
 		bannerSub.TextTransparency = 0
 	elseif state == "kickoff" and not demo then
 		bannerBox.Visible = true
 		bannerScale.Scale = 1
 		bannerText.Text = ""
-		bannerSub.Text = "Kick off"
+		bannerSub.Text = if isOnline() then `Kick off · you're {kit(localTeam).label}` else "Kick off"
 		bannerSub.TextTransparency = 1 - clamp(match.stateTimer, 0, 1)
 	end
+	pitchToast.Visible = os.clock() < pitchToastUntil
 
-	-- Scoreboard: only in a real match
+	-- Scoreboard: only in a real match. Without it, the pitch sits in the middle of the screen.
 	hud.Visible = not demo
 	hudStroke.Enabled = not demo
+	stage.Position = UDim2.fromScale(0, (if demo then 40 else 80) / 780)
 	pauseBtn.Visible = match.mode == "single" and state ~= "over"
 	hudHome.Text = teamName("home")
 	hudAway.Text = teamName("away")
+	kitHome.BackgroundColor3 = kit("home").color
+	kitAway.BackgroundColor3 = kit("away").color
 	hudScore.Text = `{match.score.home} : {match.score.away}`
 	local secs = math.ceil(match.timeLeft)
-	hudClock.Text = string.format("%d:%02d", secs // 60, secs % 60)
+	hudClock.Text = if demo then "Demo" else string.format("%d:%02d", secs // 60, secs % 60)
 	hudClock.TextColor3 = if not demo and secs <= 10 then C.away else C.muted
 
-	touchUI.Visible = UserInputService.TouchEnabled and not demo and state ~= "over" and not match.paused
+	touchUI.Visible = UserInputService.TouchEnabled and not demo and state ~= "over" and not match.paused and not anyPanelOpen()
 end
 
 -- ---------- Loop: fixed 60 steps a second, drawn every frame ----------
+local function r2(v: number): number
+	return math.floor(v * 100 + 0.5) / 100
+end
+
 local acc = 0
 RunService.RenderStepped:Connect(function(dt)
 	acc += math.min(0.25, math.max(0, dt))
 	local n = 0
 	while acc >= 1 / 60 and n < 20 do
 		n += 1
-		if not match.paused and match.state ~= "over" and charging then charge = math.min(1, charge + 1 / 45) end
 		local x, y, sprint = localAxes()
-		local input = {
-			x = x, y = y, sprint = sprint,
-			shoot = localEv.shoot, shootCharge = localEv.shootCharge, pass = localEv.pass, switch = localEv.switch,
-		}
-		match:step(input)
+		if isOnline() then
+			-- Send your controls every step, numbered, so the server can say which ones it has used
+			if charging then charge = math.min(1, charge + 1 / 45) end
+			inSeq += 1
+			x, y = r2(x), r2(y)
+			RoomInput:FireServer(Sim.packInput(inSeq, x, y, sprint))
+			if localEv.shoot or localEv.pass or localEv.switch then
+				Room:FireServer({
+					t = "ev", sh = if localEv.shoot then r2(localEv.shootCharge) else nil,
+					pa = if localEv.pass then 1 else nil, sw = if localEv.switch then 1 else nil,
+				})
+			end
+			match:guestStep(inSeq, x, y, sprint)
+		else
+			if not match.paused and match.state ~= "over" and charging then charge = math.min(1, charge + 1 / 45) end
+			match:step({
+				x = x, y = y, sprint = sprint,
+				shoot = localEv.shoot, shootCharge = localEv.shootCharge, pass = localEv.pass, switch = localEv.switch,
+			})
+		end
 		match:film()
 		localEv.shoot, localEv.pass, localEv.switch = false, false, false
-		for _, e in match.events do
-			if e == "goal" or e == "kickoff" then
-				charging = false; charge = 0
-			elseif e == "over" then
-				charging = false
-				showResult()
-			end
-		end
-		table.clear(match.events)
 		acc -= 1 / 60
 	end
 	if acc > 1 / 60 then acc = 0 end
+	for _, e in match.events do
+		if e == "goal" or e == "kickoff" then
+			charging = false; charge = 0
+		elseif e == "over" then
+			finished()
+		end
+	end
+	table.clear(match.events)
 	render(os.clock())
 end)
 
 gui.Parent = player:WaitForChild("PlayerGui")
 rescale()
 enterMenu()
+Room:FireServer({ t = "ready" })
 ]]></string>
         </Properties>
+        <Item class="ModuleScript" referent="13">
+          <Properties>
+            <string name="Name">Ui</string>
+            <string name="Source"><![CDATA[-- Building blocks for the menus and screens, styled like the browser game's style.css.
+-- Screens are built in the browser's pixel sizes inside a frame with a UIScale, so they keep the
+-- same proportions on every screen size.
+
+local Ui = {}
+
+-- ---------- Colours (style.css :root) ----------
+local hex = Color3.fromHex
+Ui.C = {
+	stand = hex("#0c1a13"),
+	stand2 = hex("#13271c"),
+	chalk = hex("#f4f7f2"),
+	muted = hex("#9fb8a8"),
+	home = hex("#2f7de1"),
+	away = hex("#e5484d"),
+	led = hex("#ffd84a"),
+	white = Color3.new(1, 1, 1),
+	black = Color3.new(0, 0, 0),
+	hover = hex("#1c3828"),
+	primaryHover = hex("#ffe37a"),
+	primaryText = hex("#1a1600"),
+	input = hex("#0a140f"),
+	bad = hex("#ff8a7a"),
+	kbd = hex("#1f3a2a"),
+}
+Ui.LINE_T = 0.86 -- --line: chalk at 14%
+local C = Ui.C
+
+-- ---------- Fonts ----------
+-- Teko (scoreboard figures) -> Oswald, the closest condensed font Roblox has. Barlow (text) -> Roboto.
+local function fontOf(name: string, weight: Enum.FontWeight, fallback: Enum.Font): Font
+	local ok, f = pcall(function()
+		return Font.new(Font.fromEnum((Enum.Font :: any)[name]).Family, weight)
+	end)
+	return if ok then f else Font.fromEnum(fallback)
+end
+Ui.TEKO = fontOf("Oswald", Enum.FontWeight.Bold, Enum.Font.GothamBold)
+Ui.TEKO_SEMI = fontOf("Oswald", Enum.FontWeight.SemiBold, Enum.Font.GothamBold)
+Ui.TEKO_MED = fontOf("Oswald", Enum.FontWeight.Medium, Enum.Font.GothamMedium)
+Ui.BARLOW = fontOf("Roboto", Enum.FontWeight.Regular, Enum.Font.Gotham)
+Ui.BARLOW_SEMI = fontOf("Roboto", Enum.FontWeight.Medium, Enum.Font.GothamMedium)
+Ui.BARLOW_BOLD = fontOf("Roboto", Enum.FontWeight.Bold, Enum.Font.GothamBold)
+
+-- ---------- Instances ----------
+function Ui.new(class: string, props: { [string]: any }?, parent: Instance?): any
+	local o = Instance.new(class)
+	if props then
+		for k, v in props do
+			(o :: any)[k] = v
+		end
+	end
+	if parent then o.Parent = parent end
+	return o
+end
+local new = Ui.new
+
+function Ui.corner(o: Instance, r: number?)
+	return new("UICorner", { CornerRadius = if r then UDim.new(0, r) else UDim.new(0.5, 0) }, o)
+end
+
+-- 1px border in the faint line colour (or any colour)
+function Ui.border(o: Instance, color: Color3?, transparency: number?, thickness: number?)
+	return new("UIStroke", {
+		Color = color or C.chalk, Transparency = if transparency then transparency else (if color then 0 else Ui.LINE_T),
+		Thickness = thickness or 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, o)
+end
+
+function Ui.pad(o: Instance, t: number, r: number?, b: number?, l: number?)
+	return new("UIPadding", {
+		PaddingTop = UDim.new(0, t), PaddingRight = UDim.new(0, r or t),
+		PaddingBottom = UDim.new(0, b or t), PaddingLeft = UDim.new(0, l or r or t),
+	}, o)
+end
+
+-- A frame at x, y (pixels), w x h
+function Ui.frame(parent: Instance, x: number, y: number, w: number, h: number, color: Color3?, transparency: number?): Frame
+	return new("Frame", {
+		Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BorderSizePixel = 0,
+		BackgroundColor3 = color or C.white, BackgroundTransparency = if color then (transparency or 0) else 1,
+	}, parent)
+end
+
+function Ui.text(parent: Instance, text: string, font: Font, size: number, color: Color3, props: { [string]: any }?): TextLabel
+	local l = new("TextLabel", {
+		BackgroundTransparency = 1, BorderSizePixel = 0, Text = text, FontFace = font, TextSize = size, TextColor3 = color,
+		Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Left,
+	}, parent)
+	if props then
+		for k, v in props do
+			(l :: any)[k] = v
+		end
+	end
+	return l
+end
+
+-- ---------- Buttons ----------
+-- kind: "default" (dark with a line), "primary" (yellow), "ghost" (no background: card tiles, slots)
+local buttonState = setmetatable({}, { __mode = "k" })
+
+local function paint(b: TextButton)
+	local s = buttonState[b]
+	if not s then return end
+	local bg = s.bg
+	if s.active then bg = C.home
+	elseif s.hover and not s.disabled then bg = if s.kind == "primary" then C.primaryHover else (s.hoverBg or C.hover) end
+	b.BackgroundColor3 = bg
+	b.BackgroundTransparency = if s.kind == "ghost" then 1 elseif s.disabled then 0.4 else 0
+	b.TextTransparency = if s.disabled then 0.4 else 0
+	if s.stroke then
+		s.stroke.Enabled = not s.active
+		s.stroke.Transparency = if s.strokeColor then (if s.disabled then 0.6 else 0) else Ui.LINE_T
+	end
+end
+
+function Ui.button(parent: Instance, text: string, kind: string?, props: { [string]: any }?): TextButton
+	kind = kind or "default"
+	local primary = kind == "primary"
+	local b = new("TextButton", {
+		AutoButtonColor = false, BorderSizePixel = 0, Text = text,
+		FontFace = if primary then Ui.TEKO else Ui.BARLOW_SEMI, TextSize = if primary then 26 else 16,
+		TextColor3 = if primary then C.primaryText else C.chalk,
+		BackgroundColor3 = if primary then C.led else C.stand2, Size = UDim2.fromOffset(100, if primary then 52 else 44),
+	}, parent)
+	Ui.corner(b, 10)
+	local s = { kind = kind, bg = b.BackgroundColor3, hover = false, disabled = false, active = false }
+	if not primary and kind ~= "ghost" then s.stroke = Ui.border(b) end
+	buttonState[b] = s
+	if props then
+		for k, v in props do
+			(b :: any)[k] = v
+		end
+	end
+	s.bg = b.BackgroundColor3
+	b.MouseEnter:Connect(function() s.hover = true; paint(b) end)
+	b.MouseLeave:Connect(function() s.hover = false; paint(b) end)
+	paint(b)
+	return b
+end
+
+function Ui.setDisabled(b: TextButton, disabled: boolean)
+	local s = buttonState[b]
+	if s then s.disabled = disabled end
+	b.Active = not disabled
+	b.AutoButtonColor = false
+	paint(b)
+end
+function Ui.isDisabled(b: TextButton): boolean
+	local s = buttonState[b]
+	return s ~= nil and s.disabled
+end
+
+-- Blue "pressed" look: difficulty, formation and filter buttons
+function Ui.setActive(b: TextButton, active: boolean)
+	local s = buttonState[b]
+	if s then s.active = active end
+	paint(b)
+end
+
+-- A coloured outline and text: Equip best, Buy, Reset club
+function Ui.outline(b: TextButton, color: Color3, textColor: Color3?)
+	local s = buttonState[b]
+	if s and s.stroke then
+		s.stroke.Color = color
+		s.strokeColor = color
+	end
+	b.TextColor3 = textColor or color
+	paint(b)
+end
+function Ui.setBackground(b: TextButton, color: Color3)
+	local s = buttonState[b]
+	if s then s.bg = color end
+	paint(b)
+end
+
+-- Clicks on a disabled button do nothing
+function Ui.onClick(b: TextButton, fn: () -> ())
+	b.Activated:Connect(function()
+		if not Ui.isDisabled(b) then fn() end
+	end)
+end
+
+-- A dashed border (style.css .hostbox): w x h box, dashes along each side
+function Ui.dashed(parent: Instance, w: number, h: number, color: Color3, radius: number)
+	local holder = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Name = "Dashes" }, parent)
+	local dash, gap = 6, 4
+	local function run(len: number, horizontal: boolean, fixed: number)
+		local start = radius
+		local span = len - 2 * radius
+		local count = math.max(1, math.floor((span + gap) / (dash + gap)))
+		local used = count * dash + (count - 1) * gap
+		local x = start + (span - used) / 2
+		for _ = 1, count do
+			if horizontal then
+				Ui.frame(holder, x, fixed, dash, 1, color)
+			else
+				Ui.frame(holder, fixed, x, 1, dash, color)
+			end
+			x += dash + gap
+		end
+	end
+	run(w, true, 0)
+	run(w, true, h - 1)
+	run(h, false, 0)
+	run(h, false, w - 1)
+	-- Rounded corners: a few dots on each
+	for _, c in { { radius, radius, -1, -1 }, { w - radius, radius, 1, -1 }, { radius, h - radius, -1, 1 }, { w - radius, h - radius, 1, 1 } } do
+		local a = math.pi / 4
+		local cx, cy = c[1] + c[3] * math.cos(a) * radius, c[2] + c[4] * math.sin(a) * radius
+		Ui.frame(holder, cx - 1, cy - 1, 2, 2, color)
+	end
+	return holder
+end
+
+-- ---------- Little animations ----------
+-- Runs fn(k) for k from 0 to 1 over secs, every frame
+local RunService = game:GetService("RunService")
+function Ui.tween(secs: number, fn: (number) -> (), done: (() -> ())?)
+	local t0 = os.clock()
+	local conn
+	conn = RunService.RenderStepped:Connect(function()
+		local k = math.min(1, (os.clock() - t0) / secs)
+		fn(k)
+		if k >= 1 then
+			conn:Disconnect()
+			if done then done() end
+		end
+	end)
+	fn(0)
+	return conn
+end
+function Ui.easeOut(k: number): number
+	return 1 - (1 - k) ^ 3
+end
+
+-- ---------- Toast (style.css #toast): a message at the bottom of the screen ----------
+local toastBox, toastText, toastStroke, toastScale
+local toastSerial = 0
+function Ui.initToast(screenRoot: Instance)
+	toastBox = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -24), Size = UDim2.fromOffset(0, 0),
+		AutomaticSize = Enum.AutomaticSize.XY, BackgroundColor3 = hex("#1d2a22"), BorderSizePixel = 0, Visible = false, ZIndex = 60,
+	}, screenRoot)
+	Ui.corner(toastBox, 12)
+	toastStroke = Ui.border(toastBox)
+	Ui.pad(toastBox, 12, 18)
+	toastScale = new("UIScale", {}, toastBox)
+	toastText = Ui.text(toastBox, "", Ui.BARLOW_SEMI, 15, C.chalk, {
+		Size = UDim2.fromOffset(0, 0), AutomaticSize = Enum.AutomaticSize.XY, TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 60,
+	})
+	new("UISizeConstraint", { MaxSize = Vector2.new(484, math.huge) }, toastText)
+end
+
+function Ui.toast(text: string, good: boolean?)
+	if not toastBox then return end
+	toastSerial += 1
+	local mine = toastSerial
+	toastText.Text = text
+	toastStroke.Color = if good then C.led else C.chalk
+	toastStroke.Transparency = if good then 0 else Ui.LINE_T
+	toastBox.Visible = true
+	Ui.tween(0.25, function(k) toastScale.Scale = 0.6 + 0.4 * Ui.easeOut(k) end)
+	task.delay(3.6, function()
+		if toastSerial == mine then toastBox.Visible = false end
+	end)
+end
+
+return Ui
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="14">
+          <Properties>
+            <string name="Name">Cards</string>
+            <string name="Source"><![CDATA[-- Player cards (style.css .card): bronze, silver, gold or hero, with the rating, position, a little
+-- top-down face, the name and four stats. Three sizes: mini (on the formation pitch), tile (lists)
+-- and big (the pack reveal).
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Core = require(ReplicatedStorage:WaitForChild("ClubCore"))
+local Ui = require(script.Parent:WaitForChild("Ui"))
+
+local Cards = {}
+local hex = Color3.fromHex
+local new, frame, text = Ui.new, Ui.frame, Ui.text
+
+-- linear-gradient(160deg, a, b at mid, c) and the text colour
+local LOOK = {
+	bronze = { hex("#e6ae7a"), hex("#a2622f"), hex("#6e3f1c"), 0.6, hex("#2a1606") },
+	silver = { hex("#f6f8fa"), hex("#bcc4cc"), hex("#8b949c"), 0.6, hex("#1d2328") },
+	gold = { hex("#fff2b0"), hex("#e8bd3a"), hex("#a97c10"), 0.55, hex("#2b1f00") },
+	hero = { hex("#d9bcff"), hex("#7a3cf0"), hex("#2d0d73"), 0.55, hex("#ffffff") },
+}
+
+-- Sizes from style.css: padding, rating, position, face, name and stat text, corner radius
+local SIZE = {
+	mini = { pt = 4, px = 5, pb = 6, ovr = 22, ovrH = 20, pos = 11, face = 24, faceT = 0, faceB = 3, name = 12, nameH = 14, radius = 12 },
+	tile = { pt = 8, px = 8, pb = 9, ovr = 30, ovrH = 27, pos = 14, face = 44, faceT = 2, faceB = 8, name = 14, nameH = 16, stat = 16, statL = 10, radius = 16 },
+	big = { pt = 16, px = 16, pb = 18, ovr = 64, ovrH = 58, pos = 22, face = 96, faceT = 4, faceB = 18, name = 22, nameH = 25, stat = 26, statL = 12, radius = 26 },
+}
+
+-- How tall a card is (its width doesn't change it)
+function Cards.height(size: string): number
+	local s = SIZE[size]
+	local h = s.pt + s.ovrH + 2 + s.faceT + s.face + s.faceB + 2 + s.nameH + s.pb
+	if s.stat then h += 2 + 4 + s.stat + s.statL + 3 end
+	return h
+end
+
+-- The face: hair on top, skin below (style.css .cface)
+local function face(parent: Instance, c, x: number, y: number, d: number)
+	-- the shoulders under the head
+	local sh = frame(parent, x + 4, y + 18, d - 8, d - 8, Color3.new(0, 0, 0), 0.78)
+	Ui.corner(sh)
+	local f = frame(parent, x, y, d, d, Color3.new(1, 1, 1), 0)
+	f.ZIndex = 2
+	Ui.corner(f)
+	local hair, skin = hex(c.hair or "#2b1d14"), hex(c.skin or "#e0ac7e")
+	new("UIGradient", {
+		Rotation = 90,
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, hair), ColorSequenceKeypoint.new(0.36, hair),
+			ColorSequenceKeypoint.new(0.361, skin), ColorSequenceKeypoint.new(1, skin),
+		}),
+	}, f)
+	Ui.border(f, Color3.new(0, 0, 0), 0.82, 3)
+	return f
+end
+
+-- A card, w wide. slotPos: the slot it's playing in, which can lower its rating (shown red, with a "!")
+function Cards.card(parent: Instance, c, size: string, w: number, slotPos: string?): Frame
+	local s = SIZE[size]
+	local r = Core.rarityOf(c.ovr)
+	local look = LOOK[r]
+	local h = Cards.height(size)
+	local holder = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(w, h), Name = "Card" }, parent)
+
+	-- Shadow, and a purple glow for heroes
+	local shadow = frame(holder, 0, 6, w, h, Color3.new(0, 0, 0), 0.72)
+	Ui.corner(shadow, s.radius)
+	if r == "hero" then
+		local glow = frame(holder, -3, -3, w + 6, h + 6, hex("#a46bff"), 0.55)
+		Ui.corner(glow, s.radius + 3)
+		Ui.border(glow, hex("#a46bff"), 0.6, 4)
+	end
+
+	local card = frame(holder, 0, 0, w, h, Color3.new(1, 1, 1), 0)
+	card.Name = "Face"
+	card.ZIndex = 2
+	Ui.corner(card, s.radius)
+	new("UIGradient", {
+		Rotation = 70,
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, look[1]), ColorSequenceKeypoint.new(look[4], look[2]), ColorSequenceKeypoint.new(1, look[3]),
+		}),
+	}, card)
+	Ui.border(card, Color3.new(1, 1, 1), if r == "hero" then 0.5 else 0.65, 2)
+
+	local ink = look[5]
+	local shown = if slotPos then Core.effOvr(c, slotPos) else c.ovr
+	local oop = slotPos ~= nil and Core.penalty(c.pos, slotPos) > 0
+	local inner = w - 2 * s.px
+	local y = s.pt
+	-- Rating and position
+	text(card, tostring(shown), Ui.TEKO, s.ovr, if oop then (if r == "hero" then hex("#ffb3ad") else hex("#c0261c")) else ink, {
+		Position = UDim2.fromOffset(s.px, y), Size = UDim2.fromOffset(inner, s.ovrH), TextYAlignment = Enum.TextYAlignment.Bottom,
+	})
+	text(card, c.pos, Ui.BARLOW_BOLD, s.pos, ink, {
+		Position = UDim2.fromOffset(s.px, y), Size = UDim2.fromOffset(inner, s.ovrH - s.ovrH * 0.12),
+		TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Bottom, TextTransparency = 0.15,
+	})
+	y += s.ovrH + 2 + s.faceT
+	face(card, c, (w - s.face) / 2, y, s.face)
+	y += s.face + s.faceB + 2
+	-- Name: just the surname on the mini cards
+	local name = c.name
+	if size == "mini" then
+		local parts = string.split(c.name, " ")
+		name = parts[#parts]
+	end
+	text(card, name, Ui.BARLOW_SEMI, s.name, ink, {
+		Position = UDim2.fromOffset(s.px - 2, y), Size = UDim2.fromOffset(inner + 4, s.nameH),
+		TextXAlignment = Enum.TextXAlignment.Center, TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	y += s.nameH
+	-- Four stats
+	if s.stat then
+		y += 2 + 4
+		local names = if c.pos == "GK" then Core.STAT_NAMES.GK else Core.STAT_NAMES.field
+		local cw = (inner - 6) / 4
+		for i = 1, 4 do
+			local x = s.px + (i - 1) * (cw + 2)
+			text(card, tostring(c.st[i]), Ui.TEKO, s.stat, ink, {
+				Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(cw, s.stat), TextXAlignment = Enum.TextXAlignment.Center,
+				TextTransparency = 0.15,
+			})
+			text(card, names[i], Ui.BARLOW_SEMI, s.statL, ink, {
+				Position = UDim2.fromOffset(x, y + s.stat), Size = UDim2.fromOffset(cw, s.statL + 3), TextXAlignment = Enum.TextXAlignment.Center,
+				TextTransparency = 0.15,
+			})
+		end
+	end
+	-- Out of position: a red "!" in the corner
+	if oop then
+		local badge = frame(holder, w - 12, -6, 18, 18, hex("#e5484d"), 0)
+		badge.ZIndex = 3
+		Ui.corner(badge)
+		text(badge, "!", Ui.BARLOW_BOLD, 13, Color3.new(1, 1, 1), { TextXAlignment = Enum.TextXAlignment.Center })
+	end
+	return holder
+end
+
+-- The yellow outline round a selected card
+function Cards.select(cardHolder: Frame, on: boolean)
+	local face = cardHolder:FindFirstChild("Face")
+	if not face then return end
+	local ring = cardHolder:FindFirstChild("Selected")
+	if on and not ring then
+		ring = new("Frame", {
+			Name = "Selected", BackgroundTransparency = 1, Position = UDim2.fromOffset(-5, -5),
+			Size = UDim2.new(1, 10, 1, 10), ZIndex = 3,
+		}, cardHolder)
+		Ui.corner(ring, 20)
+		Ui.border(ring, Ui.C.led, 0, 3)
+	elseif not on and ring then
+		ring:Destroy()
+	end
+end
+
+return Cards
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="15">
+          <Properties>
+            <string name="Name">ClubClient</string>
+            <string name="Source"><![CDATA[-- Your club, as the server last sent it. Changes go to the server, which sends the new club back.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Core = require(ReplicatedStorage:WaitForChild("ClubCore"))
+local Ui = require(script.Parent:WaitForChild("Ui"))
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local ClubRequest = Remotes:WaitForChild("ClubRequest")
+local ClubPush = Remotes:WaitForChild("ClubPush")
+
+local Club = {}
+Club.Core = Core
+Club.view = nil -- { club, pts, saved, uid }
+local listeners = {}
+
+function Club.onChange(fn: () -> ())
+	table.insert(listeners, fn)
+end
+
+local function set(view)
+	if type(view) ~= "table" or type(view.club) ~= "table" then return end
+	Club.view = view
+	for _, fn in listeners do task.spawn(fn) end
+end
+
+ClubPush.OnClientEvent:Connect(function(m)
+	if type(m) ~= "table" then return end
+	set(m.data)
+	if type(m.toast) == "string" then Ui.toast(m.toast, m.good) end
+end)
+
+-- Ask the server to do something with your club: returns its answer (nil if it couldn't be reached)
+function Club.request(action: string, a: any?, b: any?)
+	local ok, out = pcall(function() return ClubRequest:InvokeServer(action, a, b) end)
+	if not ok or type(out) ~= "table" then
+		Ui.toast("Couldn't reach the server. Try again.")
+		return nil
+	end
+	set(out.data)
+	if type(out.toast) == "string" then Ui.toast(out.toast, out.good) end
+	return out
+end
+
+function Club.ready(): boolean
+	return Club.view ~= nil
+end
+function Club.data()
+	return Club.view and Club.view.club
+end
+function Club.pts(): number
+	return if Club.view then Club.view.pts else 0
+end
+function Club.name(): string
+	return if Club.view then Club.view.club.name else "My Club"
+end
+function Club.teamOvr(): number
+	return if Club.view then Core.teamOvr(Club.view.club) else 0
+end
+function Club.lineup()
+	return if Club.view then Core.lineup(Club.view.club) else nil
+end
+
+-- Change the club on this screen straight away, before the server answers (squad swaps, formation)
+function Club.edit(fn: (any) -> ())
+	if not Club.view then return end
+	fn(Club.view.club)
+	for _, f in listeners do task.spawn(f) end
+end
+
+task.spawn(function() Club.request("get") end)
+
+return Club
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="16">
+          <Properties>
+            <string name="Name">ClubScreen</string>
+            <string name="Source"><![CDATA[-- My Club (index.html #clubPanel): your club name, points and team rating, the formation and the
+-- five players on a little pitch, the player pack, and every player you own.
+
+local Ui = require(script.Parent:WaitForChild("Ui"))
+local Cards = require(script.Parent:WaitForChild("Cards"))
+local Club = require(script.Parent:WaitForChild("ClubClient"))
+local Core = Club.Core
+
+local C = Ui.C
+local new, frame, text = Ui.new, Ui.frame, Ui.text
+local fmt = Core.fmt
+
+local Screen = {}
+
+-- Sizes (pixels inside the 1100 x 700 stage)
+local PW, PH = 1000, 668
+local PADX, PADY = 18, 16
+local IW = PW - 2 * PADX
+local COL1 = 485
+local COL2 = IW - COL1 - 18
+local X2 = PADX + COL1 + 18
+local BODY_Y = PADY + 44 + 12
+local TILE_W = 140
+local TILE_H = Cards.height("tile") + 4 + 30
+
+local panel, nameBox, ptsText, ovrText, backBtn
+local formRow, pitch, slotLayer, equipBtn, resetBtn, buyBtn, countLabel, list
+local packScene
+local sel = nil -- { slot = i } or { card = id }
+local confirmSell = nil -- the card whose Sell button was pressed once
+local resetArmed, resetSerial = false, 0
+
+local function stat(parent: Instance, order: number, before: string, after: string)
+	local row = new("Frame", { BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 44), LayoutOrder = order }, parent)
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, row)
+	local b
+	if before ~= "" then
+		text(row, before, Ui.BARLOW, 14, C.muted, { AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 44), LayoutOrder = 1 })
+	end
+	b = text(row, "0", Ui.TEKO, 22, C.led, { AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 44), LayoutOrder = 2 })
+	if after ~= "" then
+		text(row, after, Ui.BARLOW, 14, C.muted, { AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 44), LayoutOrder = 3 })
+	end
+	return b
+end
+
+-- The header row shared with the Market: a title (or name box), points and more, and Back
+function Screen.head(p: Frame, onBack: () -> ())
+	local stats = new("Frame", {
+		BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromOffset(PADX + IW - 80 - 12, PADY),
+		Size = UDim2.fromOffset(0, 44), AutomaticSize = Enum.AutomaticSize.X,
+	}, p)
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 14), SortOrder = Enum.SortOrder.LayoutOrder, VerticalAlignment = Enum.VerticalAlignment.Center }, stats)
+	local back = Ui.button(p, "Back", "default", { Position = UDim2.fromOffset(PADX + IW - 80, PADY), Size = UDim2.fromOffset(80, 44) })
+	Ui.onClick(back, onBack)
+	return stats, back
+end
+
+function Screen.panel(parent: Instance, name: string): Frame
+	local p = new("Frame", {
+		Name = name, Position = UDim2.fromOffset(50, 16), Size = UDim2.fromOffset(PW, PH),
+		BackgroundColor3 = C.stand, BackgroundTransparency = 0.08, BorderSizePixel = 0, Visible = false,
+	}, parent)
+	Ui.corner(p, 14)
+	Ui.border(p)
+	return p
+end
+
+-- A small grey heading (style.css .label)
+function Screen.label(parent: Instance, s: string, x: number, y: number, w: number): TextLabel
+	return text(parent, s, Ui.BARLOW_SEMI, 14, C.muted, { Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, 21), RichText = true })
+end
+
+-- A scrolling list with a grab-able scrollbar, like the browser's
+function Screen.scroller(parent: Instance, x: number, y: number, w: number, h: number, horizontal: boolean?): ScrollingFrame
+	local s = new("ScrollingFrame", {
+		Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(w, h), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 12, ScrollBarImageColor3 = C.muted, ScrollBarImageTransparency = 0,
+		ScrollingDirection = if horizontal then Enum.ScrollingDirection.X else Enum.ScrollingDirection.Y,
+		AutomaticCanvasSize = if horizontal then Enum.AutomaticSize.X else Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.fromOffset(0, 0), ElasticBehavior = Enum.ElasticBehavior.Never,
+		VerticalScrollBarInset = Enum.ScrollBarInset.ScrollBar, HorizontalScrollBarInset = Enum.ScrollBarInset.ScrollBar,
+	}, parent)
+	-- The scrollbar's track: only while the list overflows, and it follows the list when that moves
+	local track = new("Frame", { BackgroundColor3 = C.white, BackgroundTransparency = 0.92, BorderSizePixel = 0, ZIndex = 0, Visible = false }, parent)
+	Ui.corner(track, 6)
+	local function place()
+		local p, z = s.Position, s.Size
+		track.Position = if horizontal then UDim2.new(p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset + z.Y.Offset - 12) else UDim2.new(p.X.Scale, p.X.Offset + z.X.Offset - 12, p.Y.Scale, p.Y.Offset)
+		track.Size = if horizontal then UDim2.fromOffset(z.X.Offset, 12) else UDim2.fromOffset(12, z.Y.Offset)
+		track.Visible = s.Visible and (if horizontal then s.AbsoluteCanvasSize.X > s.AbsoluteWindowSize.X + 1 else s.AbsoluteCanvasSize.Y > s.AbsoluteWindowSize.Y + 1)
+	end
+	place()
+	for _, prop in { "Position", "Size", "Visible", "AbsoluteCanvasSize", "AbsoluteWindowSize" } do
+		s:GetPropertyChangedSignal(prop):Connect(place)
+	end
+	-- A mouse wheel scrolls a sideways row sideways
+	if horizontal then
+		s.InputChanged:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseWheel then
+				local max = math.max(0, s.AbsoluteCanvasSize.X - s.AbsoluteWindowSize.X)
+				s.CanvasPosition = Vector2.new(math.clamp(s.CanvasPosition.X - input.Position.Z * 60, 0, max), 0)
+			end
+		end)
+	end
+	return s
+end
+
+function Screen.clear(o: Instance)
+	for _, ch in o:GetChildren() do
+		if not ch:IsA("UIGridLayout") and not ch:IsA("UIListLayout") and not ch:IsA("UIPadding") then ch:Destroy() end
+	end
+end
+
+-- ---------- Building the screen ----------
+function Screen.init(stageRoot: Instance, onBack: () -> (), pack)
+	packScene = pack
+	panel = Screen.panel(stageRoot, "ClubPanel")
+
+	-- The name box stretches up to the points, like the browser's
+	local headRow = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(PADX, PADY), Size = UDim2.fromOffset(IW - 80 - 12, 44) }, panel)
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 14), SortOrder = Enum.SortOrder.LayoutOrder, VerticalAlignment = Enum.VerticalAlignment.Center }, headRow)
+	nameBox = new("TextBox", {
+		Size = UDim2.fromOffset(100, 44), LayoutOrder = 1, BackgroundColor3 = C.input, BorderSizePixel = 0,
+		FontFace = Ui.TEKO, TextSize = 30, TextColor3 = C.chalk, Text = "My Club", ClearTextOnFocus = false,
+		TextXAlignment = Enum.TextXAlignment.Left, PlaceholderText = "", ClipsDescendants = true,
+	}, headRow)
+	new("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill }, nameBox)
+	Ui.corner(nameBox, 10)
+	local nameStroke = Ui.border(nameBox)
+	Ui.pad(nameBox, 0, 12)
+	nameBox.Focused:Connect(function() nameStroke.Color = C.led; nameStroke.Transparency = 0; nameStroke.Thickness = 3 end)
+	nameBox:GetPropertyChangedSignal("Text"):Connect(function()
+		if #nameBox.Text > 18 then nameBox.Text = string.sub(nameBox.Text, 1, 18) end
+	end)
+	nameBox.FocusLost:Connect(function()
+		nameStroke.Color = C.chalk; nameStroke.Transparency = Ui.LINE_T; nameStroke.Thickness = 1
+		local typed = nameBox.Text
+		nameBox.Text = Club.name()
+		task.spawn(function()
+			local was = Core.cheatOn(Club.data())
+			Club.request("rename", typed)
+			if was ~= Core.cheatOn(Club.data()) then Screen.render() end -- the points shown change
+		end)
+	end)
+
+	local stats
+	stats, backBtn = Screen.head(panel, onBack)
+	stats.AnchorPoint = Vector2.zero
+	stats.LayoutOrder = 2
+	stats.Parent = headRow
+	ptsText = stat(stats, 1, "", "pts")
+	ovrText = stat(stats, 2, "Team OVR", "")
+
+	-- Left: formation, mini pitch, Equip best / Reset club
+	Screen.label(panel, "Formation", PADX, BODY_Y, COL1)
+	formRow = Screen.scroller(panel, PADX, BODY_Y + 21 + 4, COL1, 56, true)
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, formRow)
+	for i, f in Core.FORMATION_NAMES do
+		local b = Ui.button(formRow, f, "default", { Size = UDim2.fromOffset(74, 38), TextSize = 15, LayoutOrder = i, Name = f })
+		Ui.onClick(b, function()
+			sel = nil
+			Club.edit(function(d) d.formation = f end)
+			task.spawn(Club.request, "formation", f)
+		end)
+	end
+
+	local pitchY = BODY_Y + 21 + 4 + 56 + 10
+	local pitchH = PH - PADY - (10 + 44 + 6) - pitchY
+	pitch = new("CanvasGroup", {
+		Position = UDim2.fromOffset(PADX, pitchY), Size = UDim2.fromOffset(COL1, pitchH), BackgroundColor3 = Color3.fromHex("#45a352"),
+		BorderSizePixel = 0,
+	}, panel)
+	Ui.corner(pitch, 10)
+	for i = 0, 9 do
+		local stripe = frame(pitch, 0, 0, 0, 0, if i % 2 == 0 then Color3.fromHex("#3d9549") else Color3.fromHex("#45a352"))
+		stripe.Position = UDim2.fromScale(i * 0.1, 0)
+		stripe.Size = UDim2.fromScale(0.1, 1)
+	end
+	-- Own penalty box on the left, halfway line on the right
+	local boxLine = new("Frame", {
+		BackgroundTransparency = 1, Position = UDim2.new(0, -2, 0.22, 0), Size = UDim2.fromScale(0.18, 0.56), BorderSizePixel = 0,
+	}, pitch)
+	Ui.border(boxLine, C.white, 0.3, 2)
+	new("Frame", { BackgroundColor3 = C.white, BackgroundTransparency = 0.3, BorderSizePixel = 0, AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.new(0, 3, 1, 0) }, pitch)
+	local pitchEdge = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(PADX, pitchY), Size = UDim2.fromOffset(COL1, pitchH) }, panel)
+	Ui.corner(pitchEdge, 10)
+	Ui.border(pitchEdge, C.white, 0.2, 2)
+	slotLayer = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(PADX, pitchY), Size = UDim2.fromOffset(COL1, pitchH), ZIndex = 2 }, panel)
+
+	local actY = pitchY + pitchH + 10
+	equipBtn = Ui.button(panel, "Equip best", "default", { Position = UDim2.fromOffset(PADX, actY), Size = UDim2.fromOffset((COL1 - 8) / 2, 44) })
+	Ui.outline(equipBtn, C.led)
+	Ui.onClick(equipBtn, function()
+		sel = nil; confirmSell = nil
+		task.spawn(Club.request, "equipBest")
+	end)
+	resetBtn = Ui.button(panel, "Reset club", "default", { Position = UDim2.fromOffset(PADX + (COL1 - 8) / 2 + 8, actY), Size = UDim2.fromOffset((COL1 - 8) / 2, 44), TextColor3 = C.bad })
+	Ui.onClick(resetBtn, function()
+		-- Asks once, then starts over with a new squad, 0 pts and no record
+		resetSerial += 1
+		local mine = resetSerial
+		if not resetArmed then
+			resetArmed = true
+			Screen.renderReset()
+			task.delay(4, function()
+				if resetSerial == mine then resetArmed = false; Screen.renderReset() end
+			end)
+			return
+		end
+		resetArmed = false
+		Screen.renderReset()
+		sel = nil; confirmSell = nil
+		task.spawn(Club.request, "reset")
+	end)
+
+	-- Right: the pack, then your players
+	local store = new("Frame", { Position = UDim2.fromOffset(X2, BODY_Y), Size = UDim2.fromOffset(COL2, 83), BackgroundColor3 = C.white, BorderSizePixel = 0 }, panel)
+	Ui.corner(store, 10)
+	Ui.border(store)
+	new("UIGradient", {
+		Rotation = 30,
+		Color = ColorSequence.new(C.led, C.home),
+		Transparency = NumberSequence.new(0.84),
+	}, store)
+	text(store, "Player pack", Ui.TEKO, 24, C.chalk, { Position = UDim2.fromOffset(12, 10), Size = UDim2.fromOffset(COL2 - 24 - 222, 26) })
+	text(store, "3 random players: bronze, silver, gold or a rare hero", Ui.BARLOW, 13, C.muted, {
+		Position = UDim2.fromOffset(12, 38), Size = UDim2.fromOffset(COL2 - 24 - 222, 36), TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+	})
+	buyBtn = Ui.button(store, "Open pack · 500 pts", "primary", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(212, 52), TextSize = 22,
+	})
+	Ui.onClick(buyBtn, function()
+		Ui.setDisabled(buyBtn, true)
+		local out = Club.request("buyPack")
+		Screen.render()
+		if out and out.cards then packScene.play(out.cards, function() Screen.render() end) end
+	end)
+
+	countLabel = Screen.label(panel, "Your players (0/100)", X2, BODY_Y + 83 + 10, COL2)
+	local listY = BODY_Y + 83 + 10 + 21
+	list = Screen.scroller(panel, X2, listY, COL2, PH - PADY - listY)
+	Ui.pad(list, 4, 6, 4, 2)
+	new("UIGridLayout", {
+		CellSize = UDim2.fromOffset(TILE_W, TILE_H), CellPadding = UDim2.fromOffset(10, 10), SortOrder = Enum.SortOrder.LayoutOrder,
+	}, list)
+
+	Club.onChange(function()
+		if Screen.isOpen() then Screen.render() end
+	end)
+end
+
+function Screen.renderReset()
+	if resetArmed then
+		resetBtn.Text = "Sure? Click to delete all"
+		Ui.setBackground(resetBtn, Color3.fromHex("#7d1d21"))
+		Ui.outline(resetBtn, C.away, C.white)
+	else
+		resetBtn.Text = "Reset club"
+		Ui.setBackground(resetBtn, C.stand2)
+		Ui.outline(resetBtn, C.chalk, C.bad)
+		local s = resetBtn:FindFirstChildOfClass("UIStroke")
+		if s then s.Transparency = Ui.LINE_T end
+	end
+end
+
+-- ---------- Picking players ----------
+local function swapSquad(i: number, j: number)
+	Club.edit(function(d)
+		d.squad[i], d.squad[j] = d.squad[j], d.squad[i]
+	end)
+	task.spawn(Club.request, "squad", table.clone(Club.data().squad))
+end
+local function putIn(id: number, slot: number)
+	Club.edit(function(d) d.squad[slot] = id end)
+	task.spawn(Club.request, "squad", table.clone(Club.data().squad))
+end
+
+local function clickSlot(i: number)
+	confirmSell = nil
+	if sel and sel.slot then
+		if sel.slot ~= i then
+			local from = sel.slot
+			sel = nil
+			swapSquad(i, from)
+			return
+		end
+		sel = nil
+	elseif sel and sel.card then
+		local id = sel.card
+		sel = nil
+		putIn(id, i)
+		return
+	else
+		sel = { slot = i }
+	end
+	Screen.render()
+end
+
+local function clickCard(id: number)
+	confirmSell = nil
+	local at = table.find(Club.data().squad, id)
+	if sel and sel.slot then
+		local slot = sel.slot
+		sel = nil
+		if at then swapSquad(at, slot) else putIn(id, slot) end
+		return
+	elseif at then
+		sel = { slot = at }
+	else
+		sel = if sel and sel.card == id then nil else { card = id }
+	end
+	Screen.render()
+end
+
+-- ---------- Drawing ----------
+local function hasRoom(d): boolean
+	return #d.cards + Core.PACK_SIZE <= Core.MAX_PLAYERS
+end
+
+function Screen.render()
+	if not panel or not Club.ready() then return end
+	local d = Club.data()
+	local pts = Club.pts()
+	if not nameBox:IsFocused() then nameBox.Text = d.name end
+	ptsText.Text = fmt(pts)
+	ovrText.Text = tostring(Core.teamOvr(d))
+	countLabel.Text = `Your players ({#d.cards}/{Core.MAX_PLAYERS})`
+	countLabel.TextColor3 = if hasRoom(d) then C.muted else C.bad
+	buyBtn.Text = if not hasRoom(d) then "Club full: sell players"
+		elseif pts < Core.PACK_PRICE then `Need {Core.PACK_PRICE - pts} more pts`
+		else `Open pack · {Core.PACK_PRICE} pts`
+	Ui.setDisabled(buyBtn, pts < Core.PACK_PRICE or not hasRoom(d))
+
+	for _, b in formRow:GetChildren() do
+		if b:IsA("TextButton") then Ui.setActive(b, b.Name == d.formation) end
+	end
+
+	-- Players on the mini pitch
+	Screen.clear(slotLayer)
+	local slots = Core.slotsOf(d.formation)
+	local pw, ph = slotLayer.Size.X.Offset, slotLayer.Size.Y.Offset
+	for i, s in slots do
+		local c = Core.cardById(d, d.squad[i])
+		if c then
+			local cx, cy = (12 + (s.ax / 0.45) * 74) / 100 * pw, (8 + s.ay * 84) / 100 * ph
+			local ch = Cards.height("mini")
+			local slot = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(cx - 33, cy - ch / 2), Size = UDim2.fromOffset(66, ch), Name = "Slot" .. i }, slotLayer)
+			local card = Cards.card(slot, c, "mini", 66, s.pos)
+			Cards.select(card, sel ~= nil and sel.slot == i)
+			local tag = text(slot, s.pos, Ui.BARLOW_SEMI, 12, C.white, {
+				AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, -9), Size = UDim2.fromOffset(0, 16),
+				AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 0.4, BackgroundColor3 = C.black, ZIndex = 4,
+				TextXAlignment = Enum.TextXAlignment.Center,
+			})
+			Ui.corner(tag, 6)
+			Ui.pad(tag, 2, 6)
+			local hit = new("TextButton", { BackgroundTransparency = 1, Text = "", Size = UDim2.fromScale(1, 1), ZIndex = 5, Name = "Pick" }, slot)
+			hit.Activated:Connect(function() clickSlot(i) end)
+		end
+	end
+
+	-- Your club: squad players first, then the best cards
+	Screen.clear(list)
+	local inSquad = {}
+	for _, id in d.squad do inSquad[id] = true end
+	local cards = table.clone(d.cards)
+	table.sort(cards, function(a, b)
+		local sa, sb = inSquad[a.id] and 1 or 0, inSquad[b.id] and 1 or 0
+		if sa ~= sb then return sa > sb end
+		if a.ovr ~= b.ovr then return a.ovr > b.ovr end
+		return a.id < b.id
+	end)
+	for order, c in cards do
+		local wrap = new("Frame", { BackgroundTransparency = 1, LayoutOrder = order, Name = "Tile" .. c.id }, list)
+		local card = Cards.card(wrap, c, "tile", TILE_W)
+		Cards.select(card, sel ~= nil and sel.card == c.id)
+		local hit = new("TextButton", { BackgroundTransparency = 1, Text = "", Size = UDim2.fromOffset(TILE_W, Cards.height("tile")), ZIndex = 5, Name = "Pick" }, wrap)
+		hit.Activated:Connect(function() clickCard(c.id) end)
+		local below = Cards.height("tile") + 4
+		if inSquad[c.id] then
+			text(wrap, "In team", Ui.BARLOW, 12, C.led, { Position = UDim2.fromOffset(0, below), Size = UDim2.fromOffset(TILE_W, 16), TextXAlignment = Enum.TextXAlignment.Center })
+		else
+			-- Selling puts the player on the Market: you get the points when someone buys them
+			local price = Core.price(c.ovr)
+			local sell = Ui.button(wrap, if confirmSell == c.id then `Sure? List for {fmt(price)}` else `Sell {fmt(price)}`, "default", {
+				Position = UDim2.fromOffset(0, below), Size = UDim2.fromOffset(TILE_W, 30), TextSize = 13, Name = "Sell",
+			})
+			Ui.onClick(sell, function()
+				if #d.listed >= Core.MAX_LISTED then -- explains the limit
+					task.spawn(Club.request, "sell", c.id)
+					return
+				end
+				if confirmSell ~= c.id then
+					confirmSell = c.id
+					Screen.render()
+					return
+				end
+				confirmSell = nil
+				task.spawn(Club.request, "sell", c.id)
+			end)
+		end
+	end
+end
+
+function Screen.open()
+	sel = nil; confirmSell = nil
+	resetArmed = false
+	Screen.renderReset()
+	panel.Visible = true
+	Screen.render()
+	-- Scroll the formation row so the one you're using is in view
+	local i = table.find(Core.FORMATION_NAMES, if Club.ready() then Club.data().formation else "2-2") or 1
+	local x = (i - 1) * 80 - (COL1 - 74) / 2
+	formRow.CanvasPosition = Vector2.new(math.clamp(x, 0, 8 * 80 - 6 - COL1), 0)
+end
+
+function Screen.close()
+	panel.Visible = false
+end
+
+function Screen.isOpen(): boolean
+	return panel ~= nil and panel.Visible
+end
+
+return Screen
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="17">
+          <Properties>
+            <string name="Name">MarketScreen</string>
+            <string name="Source"><![CDATA[-- Market (index.html #marketPanel): players sold from My Club, for everyone to buy with their points.
+-- Your own players for sale are at the top; everyone else's below, with position filters and sorting.
+
+local Ui = require(script.Parent:WaitForChild("Ui"))
+local Cards = require(script.Parent:WaitForChild("Cards"))
+local Club = require(script.Parent:WaitForChild("ClubClient"))
+local ClubScreen = require(script.Parent:WaitForChild("ClubScreen"))
+local Core = Club.Core
+
+local C = Ui.C
+local new, text = Ui.new, Ui.text
+local fmt = Core.fmt
+
+local Screen = {}
+
+local PW, PH = 1000, 668
+local PADX, PADY = 18, 16
+local IW = PW - 2 * PADX
+local MINE_W = 112
+local MINE_TILE_H = Cards.height("tile") + 4 + 16 + 4 + 30
+local LIST_W = 126
+local LIST_TILE_H = Cards.height("tile") + 4 + 16 + 4 + 32
+local SORTS = { { "ovr", "Best rating" }, { "price", "Cheapest" }, { "new", "Newest" } }
+
+local panel, ptsText, countText, msgBox, msgText, mineLabel, mine, mineEmpty, bar, list, listEmpty
+local filterButtons = {}
+local sortBtn, sortMenu
+local items = {}
+local loaded, failed, problem = false, false, nil
+local busy = {}
+local filter, sort = "ALL", "ovr"
+local openSerial = 0
+
+local function stat(parent: Instance, order: number, before: string, after: string): TextLabel
+	local row = new("Frame", { BackgroundTransparency = 1, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 44), LayoutOrder = order }, parent)
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, row)
+	if before ~= "" then text(row, before, Ui.BARLOW, 14, C.muted, { AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 44), LayoutOrder = 1 }) end
+	local b = text(row, "0", Ui.TEKO, 22, C.led, { AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 44), LayoutOrder = 2 })
+	if after ~= "" then text(row, after, Ui.BARLOW, 14, C.muted, { AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 44), LayoutOrder = 3 }) end
+	return b
+end
+
+local function tile(parent: Instance, card, w: number, order: number): Frame
+	local wrap = new("Frame", { BackgroundTransparency = 1, LayoutOrder = order, Size = UDim2.fromOffset(w, 10) }, parent)
+	Cards.card(wrap, card, "tile", w)
+	return wrap
+end
+
+function Screen.init(stageRoot: Instance, onBack: () -> ())
+	panel = ClubScreen.panel(stageRoot, "MarketPanel")
+	text(panel, "Market", Ui.TEKO, 40, C.chalk, { Position = UDim2.fromOffset(PADX, PADY), Size = UDim2.fromOffset(400, 44) })
+	local stats = ClubScreen.head(panel, onBack)
+	ptsText = stat(stats, 1, "", "pts")
+	countText = stat(stats, 2, "Players", "")
+
+	msgBox = new("Frame", {
+		Position = UDim2.fromOffset(PADX, PADY + 44 + 12), Size = UDim2.fromOffset(IW, 44), BackgroundColor3 = C.led,
+		BackgroundTransparency = 0.88, BorderSizePixel = 0, Visible = false,
+	}, panel)
+	Ui.corner(msgBox, 10)
+	Ui.border(msgBox, C.led, 0.6)
+	msgText = text(msgBox, "", Ui.BARLOW_SEMI, 16, Color3.fromHex("#ffe58a"), { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0) })
+
+	mineLabel = ClubScreen.label(panel, "Your players for sale (0/10)", PADX, 0, IW)
+	mine = ClubScreen.scroller(panel, PADX, 0, IW, MINE_TILE_H + 24, true)
+	Ui.pad(mine, 4, 2, 8, 2)
+	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, mine)
+	mineEmpty = text(panel, "Sell players in My Club to list them here.", Ui.BARLOW, 14, C.muted, { Size = UDim2.fromOffset(IW, 30), Visible = false })
+
+	-- Position filter and sorting
+	bar = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(IW, 36) }, panel)
+	for i, pos in { "ALL", "GK", "DEF", "MID", "FWD" } do
+		local label = if pos == "ALL" then "All" else pos
+		local b = Ui.button(bar, label, "default", { Position = UDim2.fromOffset((i - 1) * 58, 0), Size = UDim2.fromOffset(52, 36), TextSize = 14 })
+		filterButtons[pos] = b
+		Ui.onClick(b, function()
+			filter = pos
+			Screen.render()
+		end)
+	end
+	sortBtn = Ui.button(bar, "Best rating  ▾", "default", {
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromScale(1, 0), Size = UDim2.fromOffset(140, 36), TextSize = 14,
+		BackgroundColor3 = C.input, FontFace = Ui.BARLOW_SEMI,
+	})
+	sortMenu = new("Frame", {
+		AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 40), Size = UDim2.fromOffset(140, 3 * 34 + 8),
+		BackgroundColor3 = C.input, BorderSizePixel = 0, Visible = false, ZIndex = 20,
+	}, bar)
+	Ui.corner(sortMenu, 10)
+	Ui.border(sortMenu)
+	for i, s in SORTS do
+		local o = Ui.button(sortMenu, s[2], "ghost", {
+			Position = UDim2.fromOffset(4, 4 + (i - 1) * 34), Size = UDim2.fromOffset(132, 34), TextSize = 14, ZIndex = 21,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		})
+		Ui.pad(o, 0, 8)
+		Ui.onClick(o, function()
+			sort = s[1]
+			sortMenu.Visible = false
+			Screen.render()
+		end)
+	end
+	Ui.onClick(sortBtn, function() sortMenu.Visible = not sortMenu.Visible end)
+
+	list = ClubScreen.scroller(panel, PADX, 0, IW, 100)
+	Ui.pad(list, 4, 6, 4, 2)
+	new("UIGridLayout", { CellSize = UDim2.fromOffset(LIST_W, LIST_TILE_H), CellPadding = UDim2.fromOffset(10, 10), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+	listEmpty = text(panel, "", Ui.BARLOW, 14, C.muted, { Size = UDim2.fromOffset(IW, 30), Visible = false })
+
+	Club.onChange(function()
+		if Screen.isOpen() then Screen.render() end
+	end)
+end
+
+-- ---------- Talking to the server ----------
+local function refresh()
+	local out = Club.request("market")
+	if not out then
+		failed = true
+	elseif out.problem then
+		problem = out.problem
+	elseif out.failed then
+		failed = true
+	elseif type(out.items) == "table" then
+		items = out.items
+		loaded, failed, problem = true, false, nil
+	end
+	if Screen.isOpen() then Screen.render() end
+end
+
+local function buy(x)
+	local d = Club.data()
+	if busy[x.id] or d.pendingBuy then return end
+	busy[x.id] = true
+	Screen.render()
+	Club.request("buy", x.id)
+	busy[x.id] = nil
+	refresh()
+end
+
+local function cancel(id: string)
+	if busy[id] then return end
+	busy[id] = true
+	Screen.render()
+	Club.request("cancel", id)
+	busy[id] = nil
+	refresh()
+end
+
+-- ---------- Drawing ----------
+function Screen.render()
+	if not panel or not Club.ready() then return end
+	local d = Club.data()
+	local uid = Club.view.uid
+	ptsText.Text = fmt(Club.pts())
+	local full = #d.cards >= Core.MAX_PLAYERS
+	countText.Text = `{#d.cards}/{Core.MAX_PLAYERS}`
+	countText.TextColor3 = if full then C.bad else C.led
+
+	local y = PADY + 44 + 12
+	local msg = problem or (if failed then "Can't reach the Market right now. Check your internet." elseif not loaded then "Loading players…" else nil)
+	msgBox.Visible = msg ~= nil
+	if msg then
+		msgText.Text = msg
+		y += 44 + 10
+	end
+
+	-- Your listings
+	local listed = table.clone(d.listed)
+	table.sort(listed, function(a, b) return (a.at or 0) > (b.at or 0) end)
+	mineLabel.Text = `Your players for sale ({#listed}/{Core.MAX_LISTED})`
+	mineLabel.TextColor3 = if #listed >= Core.MAX_LISTED then C.bad else C.muted
+	mineLabel.Position = UDim2.fromOffset(PADX, y)
+	y += 21 + 4
+	ClubScreen.clear(mine)
+	mine.Visible = #listed > 0
+	mineEmpty.Visible = #listed == 0
+	if #listed > 0 then
+		mine.Position = UDim2.fromOffset(PADX, y)
+		for i, e in listed do
+			local wrap = tile(mine, e.card, MINE_W, i)
+			wrap.Size = UDim2.fromOffset(MINE_W, MINE_TILE_H)
+			local below = Cards.height("tile") + 4
+			text(wrap, `{fmt(e.price)} pts`, Ui.BARLOW, 12, C.led, { Position = UDim2.fromOffset(0, below), Size = UDim2.fromOffset(MINE_W, 16), TextXAlignment = Enum.TextXAlignment.Center })
+			local b = Ui.button(wrap, if busy[e.id] then "Wait…" else "Cancel", "default", {
+				Position = UDim2.fromOffset(0, below + 20), Size = UDim2.fromOffset(MINE_W, 30), TextSize = 13, Name = "Cancel",
+			})
+			Ui.setDisabled(b, busy[e.id] == true or problem ~= nil)
+			Ui.onClick(b, function() task.spawn(cancel, e.id) end)
+		end
+		y += MINE_TILE_H + 24 + 10
+	else
+		mineEmpty.Position = UDim2.fromOffset(PADX + 2, y + 4)
+		y += 64 + 10
+	end
+
+	bar.Position = UDim2.fromOffset(PADX, y)
+	for pos, b in filterButtons do Ui.setActive(b, pos == filter) end
+	for _, s in SORTS do
+		if s[1] == sort then sortBtn.Text = s[2] .. "  ▾" end
+	end
+	y += 36 + 8
+
+	-- Everyone else's
+	local shown = {}
+	for _, x in items do
+		if x.seller ~= uid and (filter == "ALL" or x.card.pos == filter) then table.insert(shown, x) end
+	end
+	table.sort(shown, function(a, b)
+		if sort == "price" then
+			if a.price ~= b.price then return a.price < b.price end
+			return a.card.ovr > b.card.ovr
+		elseif sort == "new" then
+			return (a.created or 0) > (b.created or 0)
+		end
+		if a.card.ovr ~= b.card.ovr then return a.card.ovr > b.card.ovr end
+		return a.price < b.price
+	end)
+	list.Position = UDim2.fromOffset(PADX, y)
+	list.Size = UDim2.fromOffset(IW, PH - PADY - y)
+	ClubScreen.clear(list)
+	local have, waiting = Club.pts(), d.pendingBuy ~= nil
+	for i, x in shown do
+		local wrap = tile(list, x.card, LIST_W, i)
+		local below = Cards.height("tile") + 4
+		text(wrap, `from {x.sellerName}`, Ui.BARLOW, 12, C.muted, {
+			Position = UDim2.fromOffset(0, below), Size = UDim2.fromOffset(LIST_W, 16), TextXAlignment = Enum.TextXAlignment.Center,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+		local afford = have >= x.price
+		local b = Ui.button(wrap, if busy[x.id] then "Buying…" else `Buy {fmt(x.price)}`, "default", {
+			Position = UDim2.fromOffset(0, below + 20), Size = UDim2.fromOffset(LIST_W, 32), TextSize = 14, Name = "Buy",
+		})
+		local can = afford and not full and not waiting
+		Ui.outline(b, if can then C.led else C.chalk, if can then C.led else C.muted)
+		Ui.setDisabled(b, not can)
+		Ui.onClick(b, function() task.spawn(buy, x) end)
+	end
+	listEmpty.Visible = loaded and #shown == 0
+	listEmpty.Position = UDim2.fromOffset(PADX + 2, y + 8)
+	listEmpty.Text = if filter == "ALL" then "Nobody is selling right now. Check back later!" else `No {filter} players for sale right now.`
+end
+
+-- While the Market is open, it checks for new players every few seconds
+function Screen.open()
+	openSerial += 1
+	local serial = openSerial
+	loaded, failed = false, false
+	sortMenu.Visible = false
+	panel.Visible = true
+	Screen.render()
+	task.spawn(function()
+		while Screen.isOpen() and openSerial == serial do
+			refresh()
+			task.wait(5)
+		end
+	end)
+end
+
+function Screen.close()
+	openSerial += 1
+	panel.Visible = false
+end
+
+function Screen.isOpen(): boolean
+	return panel ~= nil and panel.Visible
+end
+
+return Screen
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="18">
+          <Properties>
+            <string name="Name">PackScene</string>
+            <string name="Source"><![CDATA[-- Opening a player pack (index.html #packScene): the pack shakes, bursts in a flash of light coloured
+-- by the best card's rarity, gives two clues (position, then rating), flips the card in, and then shows
+-- everything in the pack. Skip jumps to the end.
+
+local RunService = game:GetService("RunService")
+local Ui = require(script.Parent:WaitForChild("Ui"))
+local Cards = require(script.Parent:WaitForChild("Cards"))
+local Club = require(script.Parent:WaitForChild("ClubClient"))
+local Core = Club.Core
+
+local C = Ui.C
+local new, frame, text = Ui.new, Ui.frame, Ui.text
+local hex = Color3.fromHex
+
+local Pack = {}
+
+local W, H = 1100, 700
+local GLOW = { bronze = hex("#d08a50"), silver = hex("#e3eaf2"), gold = hex("#ffd84a"), hero = hex("#b07cff") }
+local CONFETTI = { hex("#ffd84a"), hex("#ffffff"), hex("#2f7de1"), hex("#e5484d"), hex("#7ee081"), hex("#c9a2ff") }
+local BEAMS, BEAM_L, BEAM_SEGS = 20, 790, 12
+
+local scene, beamLayer, flashLayer, skipBtn, packHolder, packGroup, packScale, clueBox, clueLabel, clueValue, clueScale
+local revealLayer, doneBox, doneRow, continueBtn
+local beams, flashRings, halos = {}, {}, {}
+local glow = GLOW.gold
+local serial = 0
+local t0 = 0
+local stage = "idle" -- shake | gone | revealed | done
+local litAt, revealAt, goneAt, clueAt = nil, nil, nil, nil
+local beamOpacity, beamTarget, beamAngle, beamSpeed = 0, 0, 0, 360 / 14
+local confetti = {}
+local count = nil -- { value, from }
+local cards, onClose = {}, nil
+
+local function lerpColor(a: Color3, b: Color3, k: number): Color3
+	return a:Lerp(b, k)
+end
+
+function Pack.init(stageRoot: Instance)
+	scene = new("Frame", { Name = "PackScene", Size = UDim2.fromOffset(W, H), BackgroundColor3 = hex("#020504"), BorderSizePixel = 0, Visible = false, ZIndex = 30, ClipsDescendants = true }, stageRoot)
+	-- radial-gradient(ellipse at 50% 60%, #14261c, #020504 75%)
+	local steps = 16
+	for i = steps, 1, -1 do
+		local k = i / steps
+		local e = frame(scene, 0, 0, 0, 0, lerpColor(hex("#14261c"), hex("#020504"), k), 0)
+		e.AnchorPoint = Vector2.new(0.5, 0.5)
+		e.Position = UDim2.fromOffset(W * 0.5, H * 0.6)
+		e.Size = UDim2.fromOffset(2 * 778 * 0.75 * k, 2 * 594 * 0.75 * k)
+		Ui.corner(e)
+	end
+
+	-- Beams of light, turning slowly
+	beamLayer = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1) }, scene)
+	-- Each beam is a thin wedge (5 degrees, like the browser's conic gradient), built from pieces that
+	-- get wider further out and fade towards the edge
+	for i = 1, BEAMS do
+		for j = 1, BEAM_SEGS do
+			local r0, r1 = (j - 1) / BEAM_SEGS * BEAM_L, j / BEAM_SEGS * BEAM_L
+			local wide = 2 * (r0 + r1) / 2 * math.tan(math.rad(2.5))
+			local b = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(r1 - r0, math.max(2, wide)), BorderSizePixel = 0, BackgroundColor3 = C.white }, beamLayer)
+			new("UIGradient", { Transparency = NumberSequence.new(r0 / BEAM_L, r1 / BEAM_L) }, b)
+			table.insert(beams, { f = b, i = i, r = (r0 + r1) / 2 })
+		end
+	end
+
+	-- The flash when the pack bursts
+	flashLayer = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Visible = false }, scene)
+	for i = 1, 9 do
+		local r = 456 * (1 - (i - 1) / 9)
+		local f = frame(flashLayer, 0, 0, 0, 0, C.white, 1)
+		f.AnchorPoint = Vector2.new(0.5, 0.5)
+		f.Position = UDim2.fromOffset(W / 2, H / 2)
+		f.Size = UDim2.fromOffset(2 * r, 2 * r)
+		Ui.corner(f)
+		flashRings[i] = { f = f, r = r }
+	end
+
+	skipBtn = Ui.button(scene, "Skip", "default", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromOffset(W - 12, 12), Size = UDim2.fromOffset(80, 38), ZIndex = 33 })
+	Ui.onClick(skipBtn, function() Pack.showDone() end)
+
+	-- The pack
+	packHolder = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(W / 2, H / 2), Size = UDim2.fromOffset(170, 250), BackgroundTransparency = 1, ZIndex = 31 }, scene)
+	packScale = new("UIScale", {}, packHolder)
+	-- box-shadow: 0 0 40px rgba(255, 216, 74, 0.45)
+	halos = { frame(packHolder, -18, -18, 206, 286, C.led, 0.8), frame(packHolder, -8, -8, 186, 266, C.led, 0.7) }
+	Ui.corner(halos[1], 34)
+	Ui.corner(halos[2], 24)
+	packGroup = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.white, BorderSizePixel = 0 }, packHolder)
+	Ui.corner(packGroup, 16)
+	new("UIGradient", {
+		Rotation = 60,
+		Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, C.led), ColorSequenceKeypoint.new(0.55, C.home), ColorSequenceKeypoint.new(1, C.stand) }),
+	}, packGroup)
+	local inset = frame(packGroup, 0, 0, 170, 250)
+	Ui.corner(inset, 16)
+	Ui.border(inset, C.white, 0.6, 3)
+	text(packGroup, "School Soccer", Ui.BARLOW_SEMI, 16, C.white, {
+		Position = UDim2.fromOffset(0, 72), Size = UDim2.fromOffset(170, 20), TextXAlignment = Enum.TextXAlignment.Center, TextTransparency = 0.15,
+	})
+	local big = text(packGroup, "PLAYER\nPACK", Ui.TEKO, 40, C.white, {
+		Position = UDim2.fromOffset(0, 98), Size = UDim2.fromOffset(170, 80), TextXAlignment = Enum.TextXAlignment.Center, LineHeight = 0.9,
+	})
+	new("UIStroke", { Color = C.black, Transparency = 0.6, Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual }, big)
+
+	-- The clues
+	clueBox = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(W / 2, H / 2), Size = UDim2.fromOffset(600, 170), BackgroundTransparency = 1, Visible = false, ZIndex = 32 }, scene)
+	clueScale = new("UIScale", {}, clueBox)
+	clueLabel = text(clueBox, "", Ui.BARLOW_SEMI, 18, C.white, { Size = UDim2.fromOffset(600, 22), TextXAlignment = Enum.TextXAlignment.Center, TextTransparency = 0.2, ZIndex = 32 })
+	clueValue = text(clueBox, "", Ui.TEKO, 150, C.led, { Position = UDim2.fromOffset(0, 24), Size = UDim2.fromOffset(600, 146), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 32 })
+	new("UIStroke", { Name = "Glow", Color = C.led, Transparency = 0.75, Thickness = 6, ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual }, clueValue)
+
+	revealLayer = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 32 }, scene)
+
+	-- Everything in the pack
+	local cardH = Cards.height("tile")
+	doneBox = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(W / 2, H / 2), Size = UDim2.fromOffset(520, 44 + 12 + cardH + 12 + 52), BackgroundTransparency = 1, Visible = false, ZIndex = 32 }, scene)
+	text(doneBox, "Your new players", Ui.TEKO, 44, C.chalk, { Size = UDim2.fromOffset(520, 44), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 32 })
+	doneRow = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 56), Size = UDim2.fromOffset(520, cardH), ZIndex = 32 }, doneBox)
+	continueBtn = Ui.button(doneBox, "Continue", "primary", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 56 + cardH + 12), Size = UDim2.fromOffset(280, 52), ZIndex = 32 })
+	Ui.onClick(continueBtn, function() Pack.close() end)
+
+	RunService.RenderStepped:Connect(function() if scene.Visible then Pack.update() end end)
+end
+
+local function clear(o: Instance)
+	for _, ch in o:GetChildren() do ch:Destroy() end
+end
+
+local function later(secs: number, fn: () -> ())
+	local mine = serial
+	task.delay(secs, function()
+		if serial == mine and scene.Visible then fn() end
+	end)
+end
+
+local function spaced(s: string): string
+	local out = {}
+	for ch in string.gmatch(string.upper(s), ".") do table.insert(out, ch) end
+	return table.concat(out, " ")
+end
+
+local function clue(label: string, value: string | number, counting: boolean?)
+	clueBox.Visible = true
+	clueLabel.Text = spaced(label)
+	clueValue.TextColor3 = glow
+	clueValue.Glow.Color = glow
+	clueValue.Text = if counting then "0" else tostring(value)
+	clueAt = os.clock()
+	count = if counting then { value = value :: number, from = os.clock() } else nil
+end
+
+local function burstConfetti()
+	for _ = 1, 60 do
+		local f = frame(revealLayer, math.random() * W, -14, 8, 13, CONFETTI[math.random(1, #CONFETTI)], 0)
+		f.ZIndex = 34
+		Ui.corner(f, 2)
+		table.insert(confetti, { f = f, x = f.Position.X.Offset, delay = math.random() * 0.6, drift = math.random(-80, 80), t0 = os.clock() })
+	end
+end
+
+function Pack.play(newCards, closeFn: (() -> ())?)
+	cards, onClose = newCards, closeFn
+	serial += 1
+	local best = cards[1]
+	local r = Core.rarityOf(best.ovr)
+	local bigOne = r == "gold" or r == "hero"
+	glow = GLOW[r]
+	for _, b in beams do b.f.BackgroundColor3 = glow end
+	for i, f in flashRings do
+		f.f.BackgroundColor3 = if i >= 7 then C.white else glow
+	end
+	clear(revealLayer)
+	confetti = {}
+	clueBox.Visible = false
+	doneBox.Visible = false
+	skipBtn.Visible = true
+	packHolder.Visible = true
+	packGroup.GroupTransparency = 0
+	packScale.Scale = 1
+	halos[1].BackgroundTransparency = 0.8
+	halos[2].BackgroundTransparency = 0.7
+	stage = "idle"
+	t0 = os.clock()
+	litAt, revealAt, goneAt, count = nil, nil, nil, nil
+	beamOpacity, beamTarget, beamSpeed = 0, 0, 360 / 14
+	flashLayer.Visible = false
+	scene.Visible = true
+
+	-- 1. The pack shakes
+	later(0.25, function() stage = "shake" end)
+	-- 2. It bursts: light floods in, coloured by the best card's rarity
+	later(1.3, function()
+		stage = "gone"; goneAt = os.clock(); litAt = os.clock()
+		beamTarget = 0.5
+		flashLayer.Visible = true
+	end)
+	-- 3. Clues, one at a time: position, then rating
+	later(2.3, function() clue("Position", best.pos) end)
+	later(3.5, function() clue("Rating", best.ovr, true) end)
+	-- 4. The card itself
+	later(4.9, function()
+		clueBox.Visible = false
+		local holder = new("CanvasGroup", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(W / 2, H / 2), Size = UDim2.fromOffset(250, Cards.height("big") + 20), BackgroundTransparency = 1, ZIndex = 33, Name = "BigCard" }, revealLayer)
+		local sc = new("UIScale", { Scale = 0.5 }, holder)
+		Cards.card(holder, best, "big", 230).Position = UDim2.fromOffset(10, 4)
+		holder.GroupTransparency = 1
+		-- flipin: cubic-bezier(0.2, 1.4, 0.4, 1), a little overshoot
+		Ui.tween(0.8, function(k)
+			local e = 1 - (1 - k) ^ 3
+			local over = e + math.sin(k * math.pi) * 0.12
+			sc.Scale = 0.5 + 0.5 * over
+			holder.GroupTransparency = 1 - math.min(1, k * 3)
+		end)
+		stage = "revealed"
+		revealAt = os.clock()
+		beamTarget, beamSpeed = 0.8, 360 / 6
+		if bigOne then burstConfetti() end
+	end)
+	-- 5. Everything in the pack
+	later(7.6, function() Pack.showDone() end)
+end
+
+function Pack.showDone()
+	serial += 1
+	stage = "done"
+	beamTarget = if revealAt then 0.8 else 0.5
+	litAt = nil
+	flashLayer.Visible = false
+	packHolder.Visible = false
+	clueBox.Visible = false
+	clear(revealLayer)
+	confetti = {}
+	skipBtn.Visible = false
+	clear(doneRow)
+	local n = #cards
+	local x0 = (520 - (n * 150 + (n - 1) * 14)) / 2
+	for i, c in cards do
+		local holder = new("CanvasGroup", { BackgroundTransparency = 1, Position = UDim2.fromOffset(x0 + (i - 1) * 164 - 6, -6), Size = UDim2.fromOffset(162, Cards.height("tile") + 16), ZIndex = 32, GroupTransparency = 1 }, doneRow)
+		local sc = new("UIScale", { Scale = 0.6 }, holder)
+		Cards.card(holder, c, "tile", 150).Position = UDim2.fromOffset(6, 6)
+		task.delay((i - 1) * 0.12, function()
+			Ui.tween(0.4, function(k)
+				local e = Ui.easeOut(k)
+				sc.Scale = 0.6 + 0.4 * e
+				holder.GroupTransparency = 1 - e
+			end)
+		end)
+	end
+	doneBox.Visible = true
+	scene.Visible = true
+end
+
+function Pack.close()
+	serial += 1
+	scene.Visible = false
+	if onClose then onClose() end
+end
+
+function Pack.isOpen(): boolean
+	return scene ~= nil and scene.Visible
+end
+
+-- Every frame while it's showing
+function Pack.update()
+	local now = os.clock()
+	local t = now - t0
+	-- The pack: floating, then shaking, then gone
+	if packHolder.Visible then
+		if stage == "shake" then
+			local k = (t % 0.12) / 0.12
+			local function at(a: number, b: number, kk: number) return a + (b - a) * kk end
+			local dx, dy, rot
+			if k < 0.25 then dx, dy, rot = at(0, -4, k / 0.25), at(0, 2, k / 0.25), at(0, -3, k / 0.25)
+			elseif k < 0.75 then local q = (k - 0.25) / 0.5; dx, dy, rot = at(-4, 4, q), at(2, -2, q), at(-3, 3, q)
+			else local q = (k - 0.75) / 0.25; dx, dy, rot = at(4, 0, q), at(-2, 0, q), at(3, 0, q) end
+			packHolder.Position = UDim2.fromOffset(W / 2 + dx, H / 2 + dy)
+			packHolder.Rotation = rot
+		elseif stage == "gone" or stage == "revealed" then
+			local k = math.min(1, (now - (goneAt or now)) / 0.35)
+			packScale.Scale = 1 + 0.7 * k
+			packGroup.GroupTransparency = k
+			halos[1].BackgroundTransparency = 0.8 + 0.2 * k
+			halos[2].BackgroundTransparency = 0.7 + 0.3 * k
+			if k >= 1 then packHolder.Visible = false end
+		else
+			local y = -8 * (1 - math.cos(t / 2.4 * math.pi * 2)) / 2
+			packHolder.Position = UDim2.fromOffset(W / 2, H / 2 + y)
+			packHolder.Rotation = 0
+		end
+	end
+	-- Beams
+	beamOpacity += (beamTarget - beamOpacity) * math.min(1, 1 / 60 / 0.2)
+	beamAngle = (beamAngle + beamSpeed / 60) % 360
+	for _, b in beams do
+		local a = math.rad(beamAngle + (b.i - 1) * 18 + 2.5)
+		b.f.Position = UDim2.fromOffset(W / 2 + math.cos(a) * b.r, H / 2 + math.sin(a) * b.r)
+		b.f.Rotation = math.deg(a)
+		b.f.BackgroundTransparency = 1 - beamOpacity * 0.55
+		b.f.Visible = beamOpacity > 0.01
+	end
+	-- The flash
+	if litAt then
+		local k = math.min(1, (now - litAt) / 0.9)
+		for i, f in flashRings do
+			local base = if i >= 7 then 0.1 elseif i >= 4 then 0.45 else 0.8
+			f.f.BackgroundTransparency = 1 - (1 - base) * (1 - k) * 0.6
+		end
+		if k >= 1 then flashLayer.Visible = false end
+	end
+	-- A clue pops in; the rating counts up
+	if clueBox.Visible and clueAt then
+		local k = math.min(1, (now - clueAt) / 0.45)
+		clueScale.Scale = 0.6 + 0.4 * Ui.easeOut(k)
+		clueLabel.TextTransparency = 1 - 0.8 * k
+		clueValue.TextTransparency = 1 - k
+		if count then
+			local kk = math.min(1, (now - count.from) / 0.9)
+			clueValue.Text = tostring(math.floor(count.value * (1 - (1 - kk) ^ 3) + 0.5))
+		end
+	end
+	-- Confetti falling
+	for _, c in confetti do
+		local k = (now - c.t0 - c.delay) / 2.6
+		if k < 0 then
+			c.f.Visible = false
+		elseif k <= 1 then
+			c.f.Visible = true
+			c.f.Position = UDim2.fromOffset(c.x + c.drift * k, -14 + 720 * k)
+			c.f.Rotation = 540 * k
+		else
+			c.f.Visible = false
+		end
+	end
+end
+
+return Pack
+]]></string>
+          </Properties>
+        </Item>
       </Item>
     </Item>
   </Item>
-  <Item class="ServerScriptService" referent="6">
+  <Item class="ServerScriptService" referent="19">
     <Properties>
       <string name="Name">ServerScriptService</string>
     </Properties>
-    <Item class="Script" referent="7">
+    <Item class="Script" referent="20">
       <Properties>
         <string name="Name">NoCharacters</string>
         <string name="Source"><![CDATA[-- School Soccer is a 2D game on the screen: nobody needs a character walking around the 3D world
@@ -1833,18 +4508,896 @@ end
 ]]></string>
       </Properties>
     </Item>
+    <Item class="Script" referent="21">
+      <Properties>
+        <string name="Name">ClubServer</string>
+        <string name="Source"><![CDATA[-- School Soccer: keeps everyone's My Club (saved in a DataStore) and runs the Market.
+-- The browser game kept the club in the browser and the Market in Firebase; here the server does both,
+-- so nobody can give themselves points or players by changing their own copy.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local DataStoreService = game:GetService("DataStoreService")
+local MemoryStoreService = game:GetService("MemoryStoreService")
+local HttpService = game:GetService("HttpService")
+local TextService = game:GetService("TextService")
+
+local Core = require(ReplicatedStorage:WaitForChild("ClubCore"))
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local ClubRequest = Remotes:WaitForChild("ClubRequest")
+local ClubPush = Remotes:WaitForChild("ClubPush")
+
+local LISTING_LIFE = 3888000 -- 45 days: the longest the Market can keep a listing
+local PAID_LIFE = 2 * 86400 -- a sold listing stays two days after the seller is paid
+local LIMIT = 500 -- most listings shown at once
+local MATCH_MIN = 170 -- seconds a match against the computer takes at least (3 minutes of play)
+
+-- ---------- Storage ----------
+local store = nil
+do
+	local ok, s = pcall(function() return DataStoreService:GetDataStore("SchoolSoccerClub_v1") end)
+	if ok then store = s end
+end
+local market = nil
+do
+	local ok, m = pcall(function() return MemoryStoreService:GetSortedMap("SchoolSoccerMarket_v1") end)
+	if ok then market = m end
+end
+
+local function now(): number
+	return DateTime.now().UnixTimestampMillis
+end
+
+-- Each player in this server: { d = club data, saved = bool, dirty = bool, busy = {}, match = start time }
+local profiles: { [Player]: any } = {}
+
+local function keyOf(player: Player): string
+	return "u" .. player.UserId
+end
+
+-- Load a club. A club saved by another server in the last 30 seconds (you just moved servers) waits a moment
+-- so that server can finish saving first.
+local function load(player: Player)
+	if not store then return Core.fresh(), false end
+	local found, ok = nil, false
+	for attempt = 1, 8 do
+		local locked = false
+		ok = pcall(function()
+			store:UpdateAsync(keyOf(player), function(old)
+				if type(old) == "table" and old.lock and old.lock.job ~= game.JobId and os.time() - (old.lock.t or 0) < 30 and attempt < 8 then
+					locked = true
+					return nil
+				end
+				local d = if type(old) == "table" and Core.valid(old.club) then Core.tidy(old.club) else Core.fresh()
+				found = d
+				return { club = d, lock = { job = game.JobId, t = os.time() } }
+			end)
+		end)
+		if ok and not locked then break end
+		task.wait(if locked then 4 else 2)
+	end
+	if not found then return Core.fresh(), false end
+	return found, ok
+end
+
+local function save(player: Player, release: boolean?)
+	local prof = profiles[player]
+	if not prof or not store or not prof.saved then return end
+	prof.dirty = false
+	local ok = pcall(function()
+		store:UpdateAsync(keyOf(player), function()
+			return { club = prof.d, lock = if release then nil else { job = game.JobId, t = os.time() } }
+		end)
+	end)
+	if not ok then prof.dirty = true end
+end
+
+-- ---------- Talking to the screen ----------
+-- What the screen gets: the whole club, the points it should show and whether it's being saved
+local function view(prof)
+	return { club = prof.d, pts = Core.pts(prof.d), saved = prof.saved, uid = prof.uid }
+end
+
+local function push(player: Player, toast: string?, good: boolean?)
+	local prof = profiles[player]
+	if prof then ClubPush:FireClient(player, { data = view(prof), toast = toast, good = good }) end
+end
+
+local function changed(player: Player)
+	local prof = profiles[player]
+	if prof then prof.dirty = true end
+end
+
+local function give(d, card)
+	local c = table.clone(card)
+	c.id = d.nextId
+	d.nextId += 1
+	table.insert(d.cards, c)
+	return c
+end
+
+local function removeListed(d, id: string)
+	for i, e in d.listed do
+		if e.id == id then
+			table.remove(d.listed, i)
+			return e
+		end
+	end
+	return nil
+end
+
+local function findListed(d, id: string)
+	for _, e in d.listed do
+		if e.id == id then return e end
+	end
+	return nil
+end
+
+-- ---------- Market ----------
+local marketProblem = if market then nil else "Can't reach the Market right now. Try again later."
+
+local function getListing(id: string)
+	return market:GetAsync(id)
+end
+
+-- Someone bought one of yours: the points are yours now
+local function collect(player: Player, id: string)
+	local prof = profiles[player]
+	if not prof then return end
+	local entry = removeListed(prof.d, id)
+	if entry then
+		prof.d.pts += entry.price -- Market sales always pay real points
+		changed(player)
+		push(player, `Sold! {entry.card.name} went for {Core.fmt(entry.price)} pts`, true)
+	end
+	pcall(function()
+		market:UpdateAsync(id, function(old)
+			if type(old) == "table" and old.status == "sold" then
+				old.status = "paid"
+				return old
+			end
+			return nil
+		end, PAID_LIFE)
+	end)
+end
+
+local function rename(player: Player, id: string)
+	local prof = profiles[player]
+	if not prof or not market then return end
+	pcall(function()
+		market:UpdateAsync(id, function(old)
+			if type(old) == "table" and old.status == "open" and old.seller == player.UserId then
+				old.sellerName = prof.d.name
+				return old
+			end
+			return nil
+		end, LISTING_LIFE)
+	end)
+end
+
+-- A purchase that was going when the server stopped
+local function finishBuy(player: Player, got: boolean)
+	local prof = profiles[player]
+	local p = prof and prof.d.pendingBuy
+	if not p then return end
+	if got then
+		give(prof.d, p.card)
+	elseif p.cheat then
+		if type(prof.d.cheatPts) == "number" then prof.d.cheatPts += p.price end
+	else
+		prof.d.pts += p.price
+	end
+	prof.d.pendingBuy = nil
+	changed(player)
+end
+
+-- Catching up: purchases that didn't finish, sales made while you were away, listings that ran out
+local function reconcile(player: Player)
+	local prof = profiles[player]
+	if not prof or not market then return end
+	local d = prof.d
+	if d.pendingBuy then
+		local ok, x = pcall(getListing, d.pendingBuy.id)
+		if ok then
+			finishBuy(player, type(x) == "table" and x.buyer == player.UserId and (x.status == "sold" or x.status == "paid"))
+			push(player)
+		end
+	end
+	for _, entry in table.clone(d.listed) do
+		if not prof.busy[entry.id] then
+			local ok, x = pcall(getListing, entry.id)
+			if ok and not prof.busy[entry.id] and profiles[player] == prof then
+				if x == nil then
+					-- Never reached the Market, or was there so long it ran out: back to your club
+					if removeListed(d, entry.id) then
+						give(d, entry.card)
+						changed(player)
+						push(player)
+					end
+				elseif x.status == "sold" or x.status == "paid" then
+					collect(player, entry.id)
+				elseif x.sellerName ~= d.name then
+					rename(player, entry.id) -- renamed while away
+				end
+			end
+		end
+	end
+end
+
+local function sell(player: Player, cardId: number)
+	local prof = profiles[player]
+	local d = prof.d
+	if not market then return { toast = marketProblem } end
+	local card = Core.cardById(d, cardId)
+	if not card or table.find(d.squad, cardId) then return {} end
+	if #d.listed >= Core.MAX_LISTED then
+		return { toast = `You already have {Core.MAX_LISTED} players for sale. Wait for one to sell, or cancel one.` }
+	end
+	local plain = table.clone(card)
+	plain.id = nil
+	local entry = { id = HttpService:GenerateGUID(false), card = plain, price = Core.price(card.ovr), at = now() }
+	-- Off your club right away, so the same player can't be listed twice or played meanwhile
+	for i, c in d.cards do
+		if c.id == cardId then table.remove(d.cards, i); break end
+	end
+	table.insert(d.listed, entry)
+	prof.busy[entry.id] = true
+	changed(player)
+	push(player)
+	local ok = pcall(function()
+		market:SetAsync(entry.id, {
+			card = plain, price = entry.price, seller = player.UserId, sellerName = d.name, status = "open", created = entry.at,
+		}, LISTING_LIFE)
+	end)
+	prof.busy[entry.id] = nil
+	if ok then
+		return { toast = `{plain.name} is on the Market for {Core.fmt(entry.price)} pts`, good = true }
+	end
+	if removeListed(d, entry.id) then
+		plain.id = card.id
+		table.insert(d.cards, plain)
+		changed(player)
+	end
+	return { toast = "Couldn't reach the Market. Your player is back in your club." }
+end
+
+-- Take your own listing back
+local function cancel(player: Player, id: string)
+	local prof = profiles[player]
+	if not market or prof.busy[id] or not findListed(prof.d, id) then return {} end
+	prof.busy[id] = true
+	local outcome = "error"
+	pcall(function()
+		market:UpdateAsync(id, function(old)
+			if old == nil then outcome = "missing"; return nil end
+			if old.status ~= "open" then outcome = "sold"; return nil end
+			outcome = "cancelled"
+			old.status = "cancelled"
+			return old
+		end, 60)
+	end)
+	if outcome == "cancelled" then pcall(function() market:RemoveAsync(id) end) end
+	prof.busy[id] = nil
+	if outcome == "cancelled" or outcome == "missing" then
+		local entry = removeListed(prof.d, id)
+		if entry then
+			give(prof.d, entry.card)
+			changed(player)
+			return { toast = `{entry.card.name} is back in your club`, good = true }
+		end
+		return {}
+	elseif outcome == "sold" then
+		task.spawn(collect, player, id)
+		return { toast = "Too late: someone just bought that player!" }
+	end
+	return { toast = "Couldn't reach the Market. Try again." }
+end
+
+-- After a club reset: take its old listings off the Market (best effort)
+local function withdraw(entries)
+	if not market then return end
+	for _, e in entries do
+		task.spawn(function()
+			local gone = false
+			pcall(function()
+				market:UpdateAsync(e.id, function(old)
+					if type(old) == "table" and old.status == "open" then
+						gone = true
+						old.status = "cancelled"
+						return old
+					end
+					return nil
+				end, 60)
+			end)
+			if gone then pcall(function() market:RemoveAsync(e.id) end) end
+		end)
+	end
+end
+
+local function buy(player: Player, id: string)
+	local prof = profiles[player]
+	local d = prof.d
+	if not market then return { toast = marketProblem } end
+	if d.pendingBuy or prof.busy[id] then return {} end
+	local ok, x = pcall(getListing, id)
+	if not ok then return { toast = "Couldn't reach the Market. Try again." } end
+	if type(x) ~= "table" or x.status ~= "open" then return { toast = "Someone else bought that player first." } end
+	if x.seller == player.UserId then return {} end
+	if Core.pts(d) < x.price then return { toast = `You need {Core.fmt(x.price - Core.pts(d))} more pts` } end
+	if #d.cards >= Core.MAX_PLAYERS then
+		return { toast = `Your club is full ({Core.MAX_PLAYERS} players). Sell some first.` }
+	end
+	-- Pay first and remember the purchase, so a server stopping mid-way can't lose the points or the player
+	local cheat = Core.cheatOn(d)
+	Core.addPts(d, -x.price)
+	d.pendingBuy = { id = id, price = x.price, card = x.card, cheat = cheat }
+	prof.busy[id] = true
+	save(player)
+	push(player)
+	local outcome = "error"
+	pcall(function()
+		market:UpdateAsync(id, function(old)
+			if type(old) ~= "table" or old.status ~= "open" then outcome = "gone"; return nil end
+			outcome = "bought"
+			old.status = "sold"
+			old.buyer = player.UserId
+			old.buyerName = d.name
+			old.sold = now()
+			return old
+		end, LISTING_LIFE)
+	end)
+	prof.busy[id] = nil
+	finishBuy(player, outcome == "bought")
+	if outcome == "bought" then
+		-- The seller gets paid now if they're in this server; otherwise their server notices soon
+		local seller = Players:GetPlayerByUserId(x.seller)
+		if seller and profiles[seller] then task.spawn(collect, seller, id) end
+		return { toast = `{x.card.name} joined your club!`, good = true }
+	elseif outcome == "gone" then
+		return { toast = "Someone else bought that player first. Your points are back." }
+	end
+	return { toast = "Couldn't reach the Market. Your points are back." }
+end
+
+-- Open listings, shared by everyone in this server for a few seconds
+local cache, cacheAt = nil, -math.huge
+local function listings()
+	if not market then return nil end
+	if cache and os.clock() - cacheAt < 3 then return cache end
+	local items = {}
+	local ok = pcall(function()
+		local lower = nil
+		for _ = 1, 10 do
+			local page = market:GetRangeAsync(Enum.SortDirection.Ascending, 200, lower)
+			for _, e in page do
+				local x = e.value
+				if type(x) == "table" and x.status == "open" and type(x.card) == "table" and type(x.card.ovr) == "number" and type(x.price) == "number" then
+					table.insert(items, {
+						id = e.key, card = x.card, price = x.price, seller = x.seller,
+						sellerName = string.sub(tostring(x.sellerName or "a club"), 1, 18), created = x.created or 0,
+					})
+				end
+			end
+			if #page < 200 or #items >= LIMIT then break end
+			lower = { key = page[#page].key }
+		end
+	end)
+	if not ok then return cache end
+	cache, cacheAt = items, os.clock()
+	return items
+end
+
+-- ---------- Club actions ----------
+local function cleanName(s: any): string?
+	if type(s) ~= "string" then return nil end
+	s = string.gsub(s, "%s+", " ")
+	s = string.sub(s, 1, 18)
+	if string.match(s, "^%s*$") then s = "My Club" end
+	return s
+end
+
+-- Club names are shown to everyone on the Market, so they go through Roblox's text filter first
+local function filtered(player: Player, s: string): string?
+	local ok, out = pcall(function()
+		local r = TextService:FilterStringAsync(s, player.UserId)
+		return r:GetNonChatStringForBroadcastAsync()
+	end)
+	return if ok then out else nil
+end
+
+local handlers = {}
+
+function handlers.get(player)
+	return {}
+end
+
+function handlers.rename(player, name)
+	local prof = profiles[player]
+	local clean = cleanName(name)
+	if not clean then return {} end
+	if clean == prof.d.name then return {} end
+	local safe = filtered(player, clean)
+	if not safe then return { toast = "Couldn't check that name. Try again." } end
+	Core.setName(prof.d, safe)
+	changed(player)
+	for _, e in prof.d.listed do
+		if not prof.busy[e.id] then task.spawn(rename, player, e.id) end
+	end
+	return {}
+end
+
+function handlers.formation(player, f)
+	local prof = profiles[player]
+	if type(f) == "string" and Core.FORMATIONS[f] then
+		prof.d.formation = f
+		changed(player)
+	end
+	return {}
+end
+
+function handlers.squad(player, ids)
+	local prof = profiles[player]
+	if type(ids) ~= "table" or #ids ~= 5 then return {} end
+	local seen = {}
+	for i = 1, 5 do
+		local id = ids[i]
+		if type(id) ~= "number" or seen[id] or not Core.cardById(prof.d, id) then return {} end
+		seen[id] = true
+	end
+	prof.d.squad = { ids[1], ids[2], ids[3], ids[4], ids[5] }
+	changed(player)
+	return {}
+end
+
+function handlers.equipBest(player)
+	local prof = profiles[player]
+	Core.equipBest(prof.d)
+	changed(player)
+	return {}
+end
+
+-- Reset club: starts over with a new squad, 0 pts and no record. Your old Market listings come down too.
+function handlers.reset(player)
+	local prof = profiles[player]
+	local wasListed = prof.d.listed
+	prof.d = Core.fresh()
+	changed(player)
+	withdraw(wasListed)
+	return {}
+end
+
+function handlers.buyPack(player)
+	local prof = profiles[player]
+	local d = prof.d
+	if Core.pts(d) < Core.PACK_PRICE or #d.cards + Core.PACK_SIZE > Core.MAX_PLAYERS then return {} end
+	Core.addPts(d, -Core.PACK_PRICE)
+	local cards = {}
+	for i = 1, Core.PACK_SIZE do cards[i] = Core.makeCard(d, Core.rollOvr()) end
+	table.sort(cards, function(a, b) return a.ovr > b.ovr end)
+	-- The cards are yours as soon as you pay, even if you leave during the cut-scene
+	for _, c in cards do table.insert(d.cards, c) end
+	d.packsOpened += 1
+	changed(player)
+	return { cards = cards }
+end
+
+function handlers.sell(player, cardId)
+	if type(cardId) ~= "number" then return {} end
+	return sell(player, cardId)
+end
+
+function handlers.cancel(player, id)
+	if type(id) ~= "string" then return {} end
+	return cancel(player, id)
+end
+
+function handlers.buy(player, id)
+	if type(id) ~= "string" then return {} end
+	return buy(player, id)
+end
+
+function handlers.market(player)
+	if not market then return { problem = "Can't reach the Market right now. Try again later." } end
+	local items = listings()
+	if not items then return { failed = true } end
+	return { items = items }
+end
+
+-- A match against the computer: started, then finished
+function handlers.start(player)
+	profiles[player].match = os.clock()
+	return {}
+end
+
+function handlers.result(player, mine, theirs)
+	local prof = profiles[player]
+	if type(mine) ~= "number" or type(theirs) ~= "number" or not prof.match then return {} end
+	if os.clock() - prof.match < MATCH_MIN then prof.match = nil; return {} end
+	prof.match = nil
+	local result = if mine > theirs then "win" elseif mine < theirs then "loss" else "draw"
+	local gain = Core.REWARD[result]
+	Core.addPts(prof.d, gain)
+	local r = prof.d.record
+	r[string.sub(result, 1, 1)] += 1
+	changed(player)
+	return { reward = { gain = gain, total = Core.fmt(Core.pts(prof.d)), canBuy = Core.pts(prof.d) >= Core.PACK_PRICE, saved = prof.saved } }
+end
+
+ClubRequest.OnServerInvoke = function(player: Player, action: any, a: any, b: any)
+	local prof = profiles[player]
+	while not prof and player.Parent do
+		task.wait(0.2)
+		prof = profiles[player]
+	end
+	if not prof or type(action) ~= "string" or not handlers[action] then return nil end
+	local ok, out = pcall(handlers[action], player, a, b)
+	if not ok then
+		warn("School Soccer:", action, out)
+		out = { toast = "Something went wrong. Try again." }
+	end
+	out = out or {}
+	out.data = view(profiles[player])
+	return out
+end
+
+-- ---------- Players coming and going ----------
+local function added(player: Player)
+	local d, saved = load(player)
+	if not player.Parent then return end
+	profiles[player] = { d = d, saved = saved, dirty = false, busy = {}, uid = player.UserId }
+	push(player)
+	task.spawn(reconcile, player)
+end
+
+Players.PlayerAdded:Connect(added)
+for _, p in Players:GetPlayers() do task.spawn(added, p) end
+
+Players.PlayerRemoving:Connect(function(player)
+	save(player, true)
+	profiles[player] = nil
+end)
+
+game:BindToClose(function()
+	for player in profiles do task.spawn(save, player, true) end
+	task.wait(3)
+end)
+
+-- Save changed clubs every few seconds
+task.spawn(function()
+	while true do
+		task.wait(6)
+		for player, prof in profiles do
+			if prof.dirty then task.spawn(save, player) end
+		end
+	end
+end)
+
+-- Your sold listings: you get paid even while you're playing
+task.spawn(function()
+	while true do
+		task.wait(15)
+		for player, prof in profiles do
+			if #prof.d.listed > 0 or prof.d.pendingBuy then task.spawn(reconcile, player) end
+		end
+	end
+end)
+]]></string>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="22">
+      <Properties>
+        <string name="Name">RoomServer</string>
+        <string name="Source"><![CDATA[-- School Soccer: online 1v1 and 2v2. The host gets a 5-character code to send to friends, like the
+-- browser game. The server runs the match and sends everyone snapshots; each player's screen draws them
+-- and sends back their controls. A code from another server takes you to that server.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local MemoryStoreService = game:GetService("MemoryStoreService")
+local TeleportService = game:GetService("TeleportService")
+
+local Sim = require(ReplicatedStorage:WaitForChild("SoccerSim"))
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local Room = Remotes:WaitForChild("Room")
+local RoomInput = Remotes:WaitForChild("RoomInput")
+local RoomSnap = Remotes:WaitForChild("RoomSnap")
+
+local CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+local CODE_LIFE = 3 * 3600
+
+local codes = nil -- code -> server, so a friend in another server can find your game
+do
+	local ok, m = pcall(function() return MemoryStoreService:GetHashMap("SchoolSoccerRooms_v1") end)
+	if ok then codes = m end
+end
+
+-- rooms[code] = { code, size, people = { { player, sid, team } }, match, nextSid, ticks }
+local rooms = {}
+local roomOf: { [Player]: any } = {}
+local pendingJoin: { [Player]: string } = {}
+
+local function makeCode(): string
+	local t = {}
+	for i = 1, 5 do
+		local n = math.random(1, #CODE_CHARS)
+		t[i] = string.sub(CODE_CHARS, n, n)
+	end
+	return table.concat(t)
+end
+
+local function send(player: Player, m)
+	if player.Parent then Room:FireClient(player, m) end
+end
+local function broadcast(room, m)
+	for _, h in room.people do send(h.player, m) end
+end
+local function personOf(room, player: Player)
+	for _, h in room.people do
+		if h.player == player then return h end
+	end
+	return nil
+end
+local function teamCount(room, team: string): number
+	local n = 0
+	for _, h in room.people do
+		if h.team == team then n += 1 end
+	end
+	return n
+end
+
+local function lobbyChanged(room)
+	local people = {}
+	for _, h in room.people do
+		table.insert(people, { sid = h.sid, team = h.team, name = h.player.DisplayName })
+	end
+	broadcast(room, { t = "lobby", people = people, code = room.code, size = room.size })
+end
+
+local function closeRoom(room)
+	rooms[room.code] = nil
+	for _, h in room.people do
+		if roomOf[h.player] == room then roomOf[h.player] = nil end
+	end
+	if codes then task.spawn(pcall, function() codes:RemoveAsync(room.code) end) end
+end
+
+local function startMatch(room)
+	room.match = room.match or Sim.new()
+	local people = {}
+	for _, h in room.people do table.insert(people, { sid = h.sid, team = h.team }) end
+	room.match:startOnline(people)
+	room.ticks = 0
+	for _, h in room.people do
+		send(h.player, { t = "start", sid = h.sid, size = room.size, team = h.team })
+	end
+	if codes then task.spawn(pcall, function() codes:RemoveAsync(room.code) end) end
+end
+
+-- Someone left: the match goes on with the computer in their place, unless nobody else is left
+local function leave(player: Player, why: string?)
+	local room = roomOf[player]
+	pendingJoin[player] = nil
+	if not room then return end
+	roomOf[player] = nil
+	local h = personOf(room, player)
+	if not h then return end
+	table.remove(room.people, table.find(room.people, h))
+	if room.match then
+		for i, q in room.match.people do
+			if q.sid == h.sid then table.remove(room.match.people, i); break end
+		end
+	end
+	local size = room.size
+	if h.sid == 0 or #room.people == 0 then
+		-- The host left, or nobody's left to play
+		local text = if h.sid == 0 then (if size == 2 then "Your friend left the game." else "The host left the game.")
+			else (if size == 4 then "Everyone left the game." else "Your friend left the game.")
+		for _, q in room.people do send(q.player, { t = "closed", text = text }) end
+		closeRoom(room)
+		return
+	end
+	if room.match then
+		if #room.people == 1 and room.people[1].sid == 0 then
+			-- The host is alone now
+			send(room.people[1].player, { t = "closed", text = if size == 4 then "Everyone left the game." else "Your friend left the game." })
+			closeRoom(room)
+			return
+		end
+		broadcast(room, { t = "note", text = `{player.DisplayName} left. The computer takes over their player.` })
+	else
+		lobbyChanged(room)
+	end
+end
+
+local function host(player: Player, size: number)
+	leave(player)
+	local code
+	for _ = 1, 20 do
+		code = makeCode()
+		local taken = rooms[code] ~= nil
+		if not taken and codes then
+			local ok, v = pcall(function() return codes:GetAsync(code) end)
+			taken = ok and v ~= nil
+		end
+		if not taken then break end
+	end
+	local room = { code = code, size = size, people = { { player = player, sid = 0, team = "home" } }, match = nil, nextSid = 1, ticks = 0 }
+	rooms[code] = room
+	roomOf[player] = room
+	if codes then
+		task.spawn(pcall, function()
+			codes:SetAsync(code, { job = game.JobId, place = game.PlaceId }, CODE_LIFE)
+		end)
+	end
+	send(player, { t = "hosted", code = code, size = size })
+	if size == 4 then lobbyChanged(room) end
+end
+
+local function join(player: Player, code: any)
+	if type(code) ~= "string" then return end
+	code = string.upper(string.gsub(code, "[^%w]", ""))
+	if #code < 5 then
+		send(player, { t = "error", text = "Enter the 5-character code your friend sent you." })
+		return
+	end
+	local room = rooms[code]
+	if room and personOf(room, player) then return end
+	if not room then
+		-- Not in this server: maybe your friend is in another one
+		local where = nil
+		if codes then
+			local ok, v = pcall(function() return codes:GetAsync(code) end)
+			if ok then where = v end
+		end
+		if type(where) == "table" and where.job ~= game.JobId then
+			send(player, { t = "status", text = "That game is in another server. Taking you there…" })
+			local ok = pcall(function()
+				local opts = Instance.new("TeleportOptions")
+				opts.ServerInstanceId = where.job
+				opts:SetTeleportData({ join = code })
+				TeleportService:TeleportAsync(where.place, { player }, opts)
+			end)
+			if not ok then send(player, { t = "error", text = "Couldn't connect to that game. Check the code and try again." }) end
+			return
+		end
+		send(player, { t = "error", text = "No game found with that code. Check it and try again." })
+		return
+	end
+	if room.match or #room.people >= room.size then
+		send(player, { t = "error", text = if room.match then "That game has already started." else "That game is full." })
+		return
+	end
+	leave(player)
+	local team = if room.size == 2 then "away" elseif teamCount(room, "home") <= teamCount(room, "away") then "home" else "away"
+	local h = { player = player, sid = room.nextSid, team = team }
+	room.nextSid += 1
+	table.insert(room.people, h)
+	roomOf[player] = room
+	send(player, { t = "welcome", sid = h.sid, size = room.size, code = room.code })
+	if room.size == 2 then
+		startMatch(room) -- 1v1: the match starts straight away
+	else
+		lobbyChanged(room)
+	end
+end
+
+local function switchTeam(room, h)
+	local to = Sim.other(h.team)
+	if teamCount(room, to) >= 2 then return end -- that team is full
+	h.team = to
+	lobbyChanged(room)
+end
+
+Room.OnServerEvent:Connect(function(player: Player, m: any)
+	if type(m) ~= "table" then return end
+	local t = m.t
+	if t == "ready" then
+		local code = pendingJoin[player]
+		pendingJoin[player] = nil
+		if code then join(player, code) end
+		return
+	elseif t == "host" then
+		host(player, if m.size == 4 then 4 else 2)
+		return
+	elseif t == "join" then
+		join(player, m.code)
+		return
+	elseif t == "leave" then
+		leave(player)
+		return
+	end
+	local room = roomOf[player]
+	if not room then return end
+	local h = personOf(room, player)
+	if not h then return end
+	local match = room.match
+	if t == "team" and not match then
+		switchTeam(room, h)
+	elseif t == "start" and h.sid == 0 and not match and #room.people > 1 then
+		startMatch(room)
+	elseif t == "skip" and match then
+		match:requestSkip()
+	elseif t == "again" and match and match.state == "over" then
+		startMatch(room)
+	elseif t == "ev" and match then
+		for _, q in match.people do
+			if q.sid == h.sid then
+				if type(m.sh) == "number" then q.inp.shoot = true; q.inp.shootCharge = Sim.clamp(m.sh, 0, 1) end
+				if m.pa then q.inp.pass = true end
+				if m.sw then q.inp.switch = true end
+			end
+		end
+	end
+end)
+
+-- Movement, about 60 times a second. Numbered, so an old one arriving late is ignored.
+RoomInput.OnServerEvent:Connect(function(player: Player, b: any)
+	local room = roomOf[player]
+	if not room or not room.match then return end
+	local h = personOf(room, player)
+	local q, x, y, sprint = Sim.unpackInput(b)
+	if not h or not q then return end
+	for _, p in room.match.people do
+		if p.sid == h.sid and q >= (p.seq or 0) then
+			p.seq = q
+			p.inp.x, p.inp.y, p.inp.sprint = x, y, sprint
+		end
+	end
+end)
+
+-- Every match in this server: 60 steps a second, about 30 snapshots a second
+local acc = 0
+RunService.Heartbeat:Connect(function(dt)
+	acc += math.min(0.25, math.max(0, dt))
+	local n = 0
+	while acc >= 1 / 60 and n < 20 do
+		n += 1
+		for _, room in rooms do
+			local match = room.match
+			if match then
+				match:step(nil)
+				table.clear(match.events)
+				room.ticks += 1
+				local every = if match.state == "over" then 20 else 2
+				if room.ticks % every == 0 then
+					local snap = match:snapshot()
+					for _, h in room.people do
+						if h.player.Parent then RoomSnap:FireClient(h.player, snap) end
+					end
+				end
+			end
+		end
+		acc -= 1 / 60
+	end
+	if acc > 1 / 60 then acc = 0 end
+end)
+
+Players.PlayerAdded:Connect(function(player)
+	-- Arrived from another server to join a friend's game
+	local ok, data = pcall(function() return player:GetJoinData() end)
+	local td = ok and type(data) == "table" and data.TeleportData
+	if type(td) == "table" and type(td.join) == "string" then pendingJoin[player] = td.join end
+end)
+Players.PlayerRemoving:Connect(function(player)
+	leave(player)
+	pendingJoin[player] = nil
+end)
+]]></string>
+      </Properties>
+    </Item>
   </Item>
-  <Item class="Workspace" referent="8">
+  <Item class="Workspace" referent="23">
     <Properties>
       <string name="Name">Workspace</string>
     </Properties>
   </Item>
-  <Item class="Lighting" referent="9">
+  <Item class="Lighting" referent="24">
     <Properties>
       <string name="Name">Lighting</string>
     </Properties>
   </Item>
-  <Item class="StarterGui" referent="10">
+  <Item class="StarterGui" referent="25">
     <Properties>
       <string name="Name">StarterGui</string>
     </Properties>
